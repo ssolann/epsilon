@@ -217,11 +217,7 @@ class ShortcutsService {
                  };
                  break;
             case 'manualScreenshot':
-                callback = () => {
-                    if(mainWindow && !mainWindow.isDestroyed()) {
-                         mainWindow.webContents.executeJavaScript('window.captureManualScreenshot && window.captureManualScreenshot();');
-                    }
-                };
+                callback = () => askService.captureManualScreenshot();
                 break;
             case 'previousResponse':
                 callback = () => sendToRenderer('navigate-previous-response');
