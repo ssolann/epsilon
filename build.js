@@ -16,6 +16,9 @@ const baseConfig = {
 const entryPoints = [
     { in: 'src/ui/app/HeaderController.js', out: 'public/build/header' },
     { in: 'src/ui/app/EpsilonApp.js', out: 'public/build/content' },
+    // AudioWorklet processor: loaded by URL at runtime from listenCapture.js, so it
+    // must be its own file next to content.js.
+    { in: 'src/ui/listen/audioCore/pcmWorklet.js', out: 'public/build/pcm-worklet' },
 ];
 
 async function build() {

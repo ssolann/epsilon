@@ -2,8 +2,27 @@ const { BrowserWindow } = require('electron');
 const { spawn } = require('child_process');
 const { createSTT } = require('../../common/ai/factory');
 const modelStateService = require('../../common/services/modelStateService');
+const { toBuffer } = require('../../common/utils/pcm');
 
 const COMPLETION_DEBOUNCE_MS = 2000;
+const PCM_MIME_TYPE = 'audio/pcm;rate=24000';
+
+/**
+ * Shape raw PCM for a provider. Audio arrives from the renderer as bytes
+ * (Uint8Array over IPC) or, from older builds, as a base64 string; only Gemini
+ * wants base64, everyone else takes the bytes as they are.
+ */
+function buildAudioPayload(provider, data, mimeType) {
+    const bytes = toBuffer(data);
+    if (!bytes) throw new Error(`Unsupported audio payload type: ${typeof data}`);
+    if (provider === 'gemini') {
+        return { audio: { data: bytes.toString('base64'), mimeType: mimeType || PCM_MIME_TYPE } };
+    }
+    if (provider === 'openai') {
+        return bytes.toString('base64'); // realtime API: input_audio_buffer.append carries base64
+    }
+    return bytes; // deepgram (ws binary frame), whisper (Buffer), anthropic (no-op)
+}
 
 // ── New heartbeat / renewal constants ────────────────────────────────────────────
 // Interval to send low-cost keep-alive messages so the remote service does not
@@ -558,15 +577,7 @@ class SttService {
             throw new Error('STT model info could not be retrieved.');
         }
 
-        let payload;
-        if (modelInfo.provider === 'gemini') {
-            payload = { audio: { data, mimeType: mimeType || 'audio/pcm;rate=24000' } };
-        } else if (modelInfo.provider === 'deepgram') {
-            payload = Buffer.from(data, 'base64'); 
-        } else {
-            payload = data;
-        }
-        await this.mySttSession.sendRealtimeInput(payload);
+        await this.mySttSession.sendRealtimeInput(buildAudioPayload(modelInfo.provider, data, mimeType));
     }
 
     async sendSystemAudioContent(data, mimeType) {
@@ -583,16 +594,7 @@ class SttService {
             throw new Error('STT model info could not be retrieved.');
         }
 
-        let payload;
-        if (modelInfo.provider === 'gemini') {
-            payload = { audio: { data, mimeType: mimeType || 'audio/pcm;rate=24000' } };
-        } else if (modelInfo.provider === 'deepgram') {
-            payload = Buffer.from(data, 'base64');
-        } else {
-            payload = data;
-        }
-
-        await this.theirSttSession.sendRealtimeInput(payload);
+        await this.theirSttSession.sendRealtimeInput(buildAudioPayload(modelInfo.provider, data, mimeType));
     }
 
     killExistingSystemAudioDump() {
@@ -677,22 +679,13 @@ class SttService {
                 audioBuffer = audioBuffer.slice(CHUNK_SIZE);
 
                 const monoChunk = CHANNELS === 2 ? this.convertStereoToMono(chunk) : chunk;
-                const base64Data = monoChunk.toString('base64');
 
-                this.sendToRenderer('system-audio-data', { data: base64Data });
+                // Raw bytes to the renderer (AEC echo reference); it arrives there as a Uint8Array.
+                this.sendToRenderer('system-audio-data', { data: monoChunk });
 
                 if (this.theirSttSession) {
                     try {
-                        let payload;
-                        if (modelInfo.provider === 'gemini') {
-                            payload = { audio: { data: base64Data, mimeType: 'audio/pcm;rate=24000' } };
-                        } else if (modelInfo.provider === 'deepgram') {
-                            payload = Buffer.from(base64Data, 'base64');
-                        } else {
-                            payload = base64Data;
-                        }
-
-                        await this.theirSttSession.sendRealtimeInput(payload);
+                        await this.theirSttSession.sendRealtimeInput(buildAudioPayload(modelInfo.provider, monoChunk, PCM_MIME_TYPE));
                     } catch (err) {
                         console.error('Error sending system audio:', err.message);
                     }

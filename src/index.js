@@ -257,6 +257,13 @@ app.on('before-quit', async (event) => {
         // 1. Stop audio capture first (immediate)
         await listenService.closeSession();
         console.log('[Shutdown] Audio capture stopped');
+
+        // 1b. Kill any resident whisper-server processes so they do not outlive the app
+        try {
+            require('./features/common/services/whisperService').stopServers();
+        } catch (whisperError) {
+            console.warn('[Shutdown] whisper-server stop failed:', whisperError.message);
+        }
         
         // 2. End all active sessions (database operations) - with error handling
         try {

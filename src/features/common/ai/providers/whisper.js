@@ -1,27 +1,41 @@
-let spawn, path, EventEmitter;
+let spawn, EventEmitter, pcm;
 
 if (typeof window === 'undefined') {
     spawn = require('child_process').spawn;
-    path = require('path');
     EventEmitter = require('events').EventEmitter;
+    pcm = require('../../utils/pcm');
 } else {
     class DummyEventEmitter {
         on() {}
         emit() {}
         removeAllListeners() {}
+        listenerCount() { return 0; }
     }
     EventEmitter = DummyEventEmitter;
 }
 
+// Audio reaches us from the renderer / SystemAudioDump at 24 kHz. whisper.cpp
+// wants 16 kHz, so every session resamples on ingest and the WAV it ships is
+// honestly labelled 16 kHz (it used to carry 24 kHz samples under a 16 kHz
+// header, which played 1.5x slow and cost 1.5x the compute).
+const INPUT_SAMPLE_RATE = 24000;
+const WHISPER_SAMPLE_RATE = 16000;
+const PROCESS_INTERVAL_MS = 1500;
+const MIN_BUFFER_BYTES = WHISPER_SAMPLE_RATE * 2 * 0.15; // 150 ms
+
 class WhisperSTTSession extends EventEmitter {
-    constructor(model, whisperService, sessionId) {
+    constructor(model, whisperService, sessionId, options = {}) {
         super();
         this.model = model;
         this.whisperService = whisperService;
         this.sessionId = sessionId || `session_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+        this.inputSampleRate = options.inputSampleRate || INPUT_SAMPLE_RATE;
+        this.resampler = pcm ? new pcm.Int16Resampler(this.inputSampleRate, WHISPER_SAMPLE_RATE) : null;
         this.process = null;
+        this.busy = false;
         this.isRunning = false;
-        this.audioBuffer = Buffer.alloc(0);
+        this.chunks = [];
+        this.bufferedBytes = 0;
         this.processingInterval = null;
         this.lastTranscription = '';
     }
@@ -29,96 +43,125 @@ class WhisperSTTSession extends EventEmitter {
     async initialize() {
         try {
             await this.whisperService.ensureModelAvailable(this.model);
+            // Persistent server keeps the model loaded between chunks. If it is
+            // unavailable we fall back to one whisper-cli process per chunk.
+            if (typeof this.whisperService.ensureServer === 'function') {
+                try {
+                    await this.whisperService.ensureServer(this.model);
+                } catch (error) {
+                    console.warn(`[WhisperSTT-${this.sessionId}] whisper-server unavailable, falling back to whisper-cli per chunk:`, error.message);
+                }
+            }
             this.isRunning = true;
             this.startProcessingLoop();
             return true;
         } catch (error) {
             console.error('[WhisperSTT] Initialization error:', error);
-            this.emit('error', error);
+            this.emitError(error);
             return false;
         }
     }
 
     startProcessingLoop() {
-        this.processingInterval = setInterval(async () => {
-            const minBufferSize = 16000 * 2 * 0.15;
-            if (this.audioBuffer.length >= minBufferSize && !this.process) {
-                console.log(`[WhisperSTT-${this.sessionId}] Processing audio chunk, buffer size: ${this.audioBuffer.length}`);
-                await this.processAudioChunk();
+        this.processingInterval = setInterval(() => {
+            if (this.bufferedBytes >= MIN_BUFFER_BYTES && !this.busy) {
+                this.processAudioChunk().catch(error => {
+                    console.error('[WhisperSTT] Processing error:', error);
+                });
             }
-        }, 1500);
+        }, PROCESS_INTERVAL_MS);
+    }
+
+    takeBufferedAudio() {
+        const audio = this.chunks.length === 1 ? this.chunks[0] : Buffer.concat(this.chunks);
+        this.chunks = [];
+        this.bufferedBytes = 0;
+        return audio;
     }
 
     async processAudioChunk() {
-        if (!this.isRunning || this.audioBuffer.length === 0) return;
+        if (!this.isRunning || this.bufferedBytes === 0 || this.busy) return;
 
-        const audioData = this.audioBuffer;
-        this.audioBuffer = Buffer.alloc(0);
+        const audio = this.takeBufferedAudio();
+        this.busy = true;
+        try {
+            const useServer = typeof this.whisperService.hasServer === 'function' && this.whisperService.hasServer(this.model);
+            const text = useServer
+                ? await this.transcribeViaServer(audio)
+                : await this.transcribeViaProcess(audio);
+            this.emitTranscription(text);
+        } catch (error) {
+            console.error(`[WhisperSTT-${this.sessionId}] Processing error:`, error);
+            this.emitError(error);
+        } finally {
+            this.busy = false;
+        }
+    }
+
+    async transcribeViaServer(audio) {
+        const wav = Buffer.concat([pcm.wavHeader(audio.length, WHISPER_SAMPLE_RATE), audio]);
+        return this.whisperService.transcribeViaServer(this.model, wav);
+    }
+
+    async transcribeViaProcess(audio) {
+        const tempFile = await this.whisperService.saveAudioToTemp(audio, this.sessionId, WHISPER_SAMPLE_RATE);
+        if (!tempFile || typeof tempFile !== 'string') {
+            throw new Error(`Invalid temp file path: ${tempFile}`);
+        }
 
         try {
-            const tempFile = await this.whisperService.saveAudioToTemp(audioData, this.sessionId);
-            
-            if (!tempFile || typeof tempFile !== 'string') {
-                console.error('[WhisperSTT] Invalid temp file path:', tempFile);
-                return;
-            }
-            
             const whisperPath = await this.whisperService.getWhisperPath();
             const modelPath = await this.whisperService.getModelPath(this.model);
-
             if (!whisperPath || !modelPath) {
-                console.error('[WhisperSTT] Invalid whisper or model path:', { whisperPath, modelPath });
-                return;
+                throw new Error(`Invalid whisper or model path: ${whisperPath}, ${modelPath}`);
             }
 
-            this.process = spawn(whisperPath, [
-                '-m', modelPath,
-                '-f', tempFile,
-                '--no-timestamps',
-                '--output-txt',
-                '--output-json',
-                '--language', 'auto',
-                '--threads', '4',
-                '--print-progress', 'false'
-            ]);
+            return await new Promise((resolve, reject) => {
+                const proc = spawn(whisperPath, [
+                    '-m', modelPath,
+                    '-f', tempFile,
+                    '--no-timestamps',
+                    '--language', 'auto',
+                    '--threads', '4',
+                    '--print-progress', 'false',
+                ]);
+                this.process = proc;
 
-            let output = '';
-            let errorOutput = '';
-
-            this.process.stdout.on('data', (data) => {
-                output += data.toString();
-            });
-
-            this.process.stderr.on('data', (data) => {
-                errorOutput += data.toString();
-            });
-
-            this.process.on('close', async (code) => {
-                this.process = null;
-                
-                if (code === 0 && output.trim()) {
-                    const transcription = output.trim();
-                    if (transcription && transcription !== this.lastTranscription) {
-                        this.lastTranscription = transcription;
-                        console.log(`[WhisperSTT-${this.sessionId}] Transcription: "${transcription}"`);
-                        this.emit('transcription', {
-                            text: transcription,
-                            timestamp: Date.now(),
-                            confidence: 1.0,
-                            sessionId: this.sessionId
-                        });
+                let output = '';
+                let errorOutput = '';
+                proc.stdout.on('data', data => { output += data.toString(); });
+                proc.stderr.on('data', data => { errorOutput += data.toString(); });
+                proc.on('error', reject);
+                proc.on('close', code => {
+                    if (this.process === proc) this.process = null;
+                    if (code === 0) {
+                        resolve(output);
+                    } else {
+                        reject(new Error(`whisper-cli exited with code ${code}: ${errorOutput.trim().slice(-500)}`));
                     }
-                } else if (errorOutput) {
-                    console.error(`[WhisperSTT-${this.sessionId}] Process error:`, errorOutput);
-                }
-
-                await this.whisperService.cleanupTempFile(tempFile);
+                });
             });
-
-        } catch (error) {
-            console.error('[WhisperSTT] Processing error:', error);
-            this.emit('error', error);
+        } finally {
+            await this.whisperService.cleanupTempFile(tempFile);
         }
+    }
+
+    emitTranscription(rawText) {
+        const transcription = (rawText || '').trim();
+        if (!transcription || transcription === this.lastTranscription) return;
+        this.lastTranscription = transcription;
+        console.log(`[WhisperSTT-${this.sessionId}] Transcription: "${transcription}"`);
+        this.emit('transcription', {
+            text: transcription,
+            timestamp: Date.now(),
+            confidence: 1.0,
+            sessionId: this.sessionId,
+        });
+    }
+
+    emitError(error) {
+        // EventEmitter throws on an unhandled 'error' event; only emit when someone listens.
+        if (this.listenerCount('error') > 0) this.emit('error', error);
     }
 
     sendRealtimeInput(audioData) {
@@ -127,31 +170,18 @@ class WhisperSTTSession extends EventEmitter {
             return;
         }
 
-        if (typeof audioData === 'string') {
-            try {
-                audioData = Buffer.from(audioData, 'base64');
-            } catch (error) {
-                console.error('[WhisperSTT] Failed to decode base64 audio data:', error);
-                return;
-            }
-        } else if (audioData instanceof ArrayBuffer) {
-            audioData = Buffer.from(audioData);
-        } else if (!Buffer.isBuffer(audioData) && !(audioData instanceof Uint8Array)) {
+        const buf = pcm.toBuffer(audioData);
+        if (!buf) {
             console.error('[WhisperSTT] Invalid audio data type:', typeof audioData);
             return;
         }
+        if (buf.length < 2) return;
 
-        if (!Buffer.isBuffer(audioData)) {
-            audioData = Buffer.from(audioData);
-        }
-
-        if (audioData.length > 0) {
-            this.audioBuffer = Buffer.concat([this.audioBuffer, audioData]);
-            // Log every 10th audio chunk to avoid spam
-            if (Math.random() < 0.1) {
-                console.log(`[WhisperSTT-${this.sessionId}] Received audio chunk: ${audioData.length} bytes, total buffer: ${this.audioBuffer.length} bytes`);
-            }
-        }
+        const resampled = this.resampler.process(pcm.bufferToInt16(buf));
+        if (resampled.length === 0) return;
+        const out = pcm.int16ToBuffer(resampled);
+        this.chunks.push(out);
+        this.bufferedBytes += out.length;
     }
 
     async close() {
@@ -168,6 +198,8 @@ class WhisperSTTSession extends EventEmitter {
             this.process = null;
         }
 
+        this.chunks = [];
+        this.bufferedBytes = 0;
         this.removeAllListeners();
     }
 }
@@ -193,33 +225,24 @@ class WhisperProvider {
 
     async createSTT(config) {
         await this.initialize();
-        
+
         const model = config.model || 'whisper-tiny';
         const sessionType = config.sessionType || 'unknown';
         console.log(`[WhisperProvider] Creating ${sessionType} STT session with model: ${model}`);
-        
-        // Create unique session ID based on type
+
         const sessionId = `${sessionType}_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`;
         const session = new WhisperSTTSession(model, this.whisperService, sessionId);
-        
-        // Log session creation
         console.log(`[WhisperProvider] Created session: ${sessionId}`);
-        
+
+        if (config.callbacks) {
+            if (config.callbacks.onmessage) session.on('transcription', config.callbacks.onmessage);
+            if (config.callbacks.onerror) session.on('error', config.callbacks.onerror);
+            if (config.callbacks.onclose) session.on('close', config.callbacks.onclose);
+        }
+
         const initialized = await session.initialize();
         if (!initialized) {
             throw new Error('Failed to initialize Whisper STT session');
-        }
-
-        if (config.callbacks) {
-            if (config.callbacks.onmessage) {
-                session.on('transcription', config.callbacks.onmessage);
-            }
-            if (config.callbacks.onerror) {
-                session.on('error', config.callbacks.onerror);
-            }
-            if (config.callbacks.onclose) {
-                session.on('close', config.callbacks.onclose);
-            }
         }
 
         return session;
@@ -237,5 +260,7 @@ class WhisperProvider {
 
 module.exports = {
     WhisperProvider,
-    WhisperSTTSession
+    WhisperSTTSession,
+    WHISPER_SAMPLE_RATE,
+    INPUT_SAMPLE_RATE,
 };

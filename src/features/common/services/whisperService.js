@@ -6,12 +6,20 @@ const fs = require('fs');
 const os = require('os');
 const https = require('https');
 const crypto = require('crypto');
+const net = require('net');
 const { spawnAsync } = require('../utils/spawnHelper');
 const { DOWNLOAD_CHECKSUMS } = require('../config/checksums');
+const pcm = require('../utils/pcm');
 
 const execAsync = promisify(exec);
 
 const fsPromises = fs.promises;
+
+// whisper-server keeps a model resident between requests. Loading a model per
+// chunk (the whisper-cli path) costs ~100 ms for base and seconds for medium on
+// every 1.5 s of audio; the server brings a chunk down to inference time only.
+const SERVER_START_TIMEOUT_MS = 90 * 1000; // medium on a slow disk can take a while
+const SERVER_THREADS = 4;
 
 class WhisperService extends EventEmitter {
     constructor() {
@@ -27,7 +35,11 @@ class WhisperService extends EventEmitter {
         this.sessionPool = [];
         this.activeSessions = new Map();
         this.maxSessions = 3;
-        
+
+        // Persistent whisper-server processes, one per model: modelId -> { proc, port, ready, starting }
+        this.servers = new Map();
+        this.serverPath = undefined; // undefined = not probed yet, null = not available
+
         // 설치 상태
         this.installState = {
             isInstalled: false,
@@ -355,9 +367,170 @@ class WhisperService extends EventEmitter {
         for (const session of this.activeSessions.values()) {
             await session.destroy();
         }
-        
+
         this.activeSessions.clear();
         this.sessionPool = [];
+        this.stopServers();
+    }
+
+    // ── Persistent whisper-server ─────────────────────────────────────────────
+
+    /** Locate whisper-server: on PATH, or next to the whisper-cli binary we use. Cached. */
+    async getServerPath() {
+        if (this.serverPath !== undefined) return this.serverPath;
+
+        const onPath = await this.checkCommand('whisper-server');
+        if (onPath) {
+            this.serverPath = onPath;
+            return onPath;
+        }
+
+        if (this.whisperPath) {
+            const ext = this.getPlatform() === 'win32' ? '.exe' : '';
+            const sibling = path.join(path.dirname(this.whisperPath), `whisper-server${ext}`);
+            try {
+                await fsPromises.access(sibling, fs.constants.X_OK);
+                this.serverPath = sibling;
+                return sibling;
+            } catch (error) {
+                // not there
+            }
+        }
+
+        console.log('[WhisperService] whisper-server not found; sessions will spawn whisper-cli per chunk');
+        this.serverPath = null;
+        return null;
+    }
+
+    hasServer(modelId) {
+        return this.servers.get(modelId)?.ready === true;
+    }
+
+    getFreePort() {
+        return new Promise((resolve, reject) => {
+            const srv = net.createServer();
+            srv.unref();
+            srv.on('error', reject);
+            srv.listen(0, '127.0.0.1', () => {
+                const { port } = srv.address();
+                srv.close(() => resolve(port));
+            });
+        });
+    }
+
+    /**
+     * Start (or reuse) a whisper-server for the model. Resolves once it answers HTTP.
+     * Throws when no server binary exists so callers can fall back to whisper-cli.
+     */
+    async ensureServer(modelId) {
+        const existing = this.servers.get(modelId);
+        if (existing) {
+            if (existing.ready) return existing;
+            if (existing.starting) return existing.starting;
+        }
+
+        const serverPath = await this.getServerPath();
+        if (!serverPath) throw new Error('whisper-server binary not available');
+
+        const modelPath = await this.getModelPath(modelId);
+        const port = await this.getFreePort();
+        const entry = { proc: null, port, ready: false, starting: null, modelId };
+        this.servers.set(modelId, entry);
+
+        entry.starting = (async () => {
+            const args = [
+                '-m', modelPath,
+                '--host', '127.0.0.1',
+                '--port', String(port),
+                '-t', String(SERVER_THREADS),
+                '-l', 'auto',
+                '--no-timestamps',
+            ];
+            console.log(`[WhisperService] Starting whisper-server for ${modelId} on port ${port}`);
+            const proc = spawn(serverPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+            entry.proc = proc;
+
+            let stderrTail = '';
+            proc.stderr.on('data', data => {
+                stderrTail = (stderrTail + data.toString()).slice(-2000);
+            });
+            proc.stdout.on('data', () => {});
+            proc.on('error', err => {
+                console.error(`[WhisperService] whisper-server (${modelId}) error:`, err.message);
+            });
+            proc.on('close', code => {
+                console.log(`[WhisperService] whisper-server (${modelId}) exited with code ${code}`);
+                if (this.servers.get(modelId) === entry) this.servers.delete(modelId);
+            });
+
+            const deadline = Date.now() + SERVER_START_TIMEOUT_MS;
+            while (Date.now() < deadline) {
+                if (proc.exitCode !== null) {
+                    throw new Error(`whisper-server exited during startup (code ${proc.exitCode}): ${stderrTail.trim().slice(-500)}`);
+                }
+                if (await this.pingServer(port)) {
+                    entry.ready = true;
+                    entry.starting = null;
+                    console.log(`[WhisperService] whisper-server for ${modelId} ready on port ${port}`);
+                    return entry;
+                }
+                await new Promise(r => setTimeout(r, 150));
+            }
+            throw new Error('whisper-server did not become ready in time');
+        })().catch(err => {
+            this.servers.delete(modelId);
+            if (entry.proc && entry.proc.exitCode === null) entry.proc.kill('SIGTERM');
+            throw err;
+        });
+
+        return entry.starting;
+    }
+
+    async pingServer(port) {
+        try {
+            const res = await fetch(`http://127.0.0.1:${port}/`, { method: 'GET', signal: AbortSignal.timeout(1000) });
+            return res.status > 0;
+        } catch (error) {
+            return false;
+        }
+    }
+
+    /** POST a 16 kHz mono WAV to the model's server and return the transcript text. */
+    async transcribeViaServer(modelId, wavBuffer) {
+        const entry = this.servers.get(modelId);
+        if (!entry || !entry.ready) throw new Error(`whisper-server for ${modelId} is not running`);
+
+        const form = new FormData();
+        form.append('file', new Blob([wavBuffer], { type: 'audio/wav' }), 'chunk.wav');
+        form.append('response_format', 'json');
+        form.append('temperature', '0.0');
+        // Each chunk is independent. Without these the server feeds the previous
+        // request's tokens in as prompt context and quickly degenerates to one word.
+        form.append('no_context', 'true');
+        form.append('max_context', '0');
+
+        const res = await fetch(`http://127.0.0.1:${entry.port}/inference`, {
+            method: 'POST',
+            body: form,
+            signal: AbortSignal.timeout(60 * 1000),
+        });
+        if (!res.ok) {
+            const body = await res.text().catch(() => '');
+            throw new Error(`whisper-server HTTP ${res.status}: ${body.slice(0, 300)}`);
+        }
+        const json = await res.json();
+        if (json && typeof json.error === 'string') throw new Error(`whisper-server: ${json.error}`);
+        return typeof json?.text === 'string' ? json.text : '';
+    }
+
+    stopServers() {
+        for (const [modelId, entry] of this.servers) {
+            if (entry.proc && entry.proc.exitCode === null) {
+                console.log(`[WhisperService] Stopping whisper-server for ${modelId}`);
+                entry.proc.kill('SIGTERM');
+            }
+        }
+        this.servers.clear();
     }
 
     async ensureWhisperBinary() {
@@ -520,40 +693,22 @@ class WhisperService extends EventEmitter {
         return this.whisperPath;
     }
 
-    async saveAudioToTemp(audioBuffer, sessionId = '') {
+    async saveAudioToTemp(audioBuffer, sessionId = '', sampleRate = 16000) {
         const timestamp = Date.now();
         const random = Math.random().toString(36).substr(2, 6);
         const sessionPrefix = sessionId ? `${sessionId}_` : '';
         const tempFile = path.join(this.tempDir, `audio_${sessionPrefix}${timestamp}_${random}.wav`);
-        
-        const wavHeader = this.createWavHeader(audioBuffer.length);
+
+        const wavHeader = this.createWavHeader(audioBuffer.length, sampleRate);
         const wavBuffer = Buffer.concat([wavHeader, audioBuffer]);
-        
+
         await fsPromises.writeFile(tempFile, wavBuffer);
         return tempFile;
     }
 
-    createWavHeader(dataSize) {
-        const header = Buffer.alloc(44);
-        const sampleRate = 16000;
-        const numChannels = 1;
-        const bitsPerSample = 16;
-        
-        header.write('RIFF', 0);
-        header.writeUInt32LE(36 + dataSize, 4);
-        header.write('WAVE', 8);
-        header.write('fmt ', 12);
-        header.writeUInt32LE(16, 16);
-        header.writeUInt16LE(1, 20);
-        header.writeUInt16LE(numChannels, 22);
-        header.writeUInt32LE(sampleRate, 24);
-        header.writeUInt32LE(sampleRate * numChannels * bitsPerSample / 8, 28);
-        header.writeUInt16LE(numChannels * bitsPerSample / 8, 32);
-        header.writeUInt16LE(bitsPerSample, 34);
-        header.write('data', 36);
-        header.writeUInt32LE(dataSize, 40);
-        
-        return header;
+    /** The header must state the real rate of the samples; callers resample to 16 kHz first. */
+    createWavHeader(dataSize, sampleRate = 16000) {
+        return pcm.wavHeader(dataSize, sampleRate);
     }
 
     async cleanupTempFile(filePath) {
