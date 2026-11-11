@@ -39,21 +39,25 @@ class WhisperService extends EventEmitter {
             'whisper-tiny': {
                 name: 'Tiny',
                 size: '39M',
+                minBytes: 70 * 1024 * 1024,
                 url: 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin'
             },
             'whisper-base': {
                 name: 'Base',
                 size: '74M',
+                minBytes: 140 * 1024 * 1024,
                 url: 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin'
             },
             'whisper-small': {
                 name: 'Small',
                 size: '244M',
+                minBytes: 450 * 1024 * 1024,
                 url: 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin'
             },
             'whisper-medium': {
                 name: 'Medium',
                 size: '769M',
+                minBytes: 1400 * 1024 * 1024,
                 url: 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium.bin'
             }
         };
@@ -179,24 +183,30 @@ class WhisperService extends EventEmitter {
             ...downloadOptions 
         } = options;
         
+        // Download into a sibling temp path and only rename into place once the
+        // bytes are complete (and the checksum passes), so an interrupted download
+        // never leaves a truncated file at the final path.
+        const partialPath = `${destination}.part`;
+
         for (let attempt = 1; attempt <= maxRetries; attempt++) {
             try {
-                const result = await this.downloadFile(url, destination, { 
+                const result = await this.downloadFile(url, partialPath, { 
                     ...downloadOptions, 
                     modelId 
                 });
                 
                 if (expectedChecksum) {
-                    const isValid = await this.verifyChecksum(destination, expectedChecksum);
+                    const isValid = await this.verifyChecksum(partialPath, expectedChecksum);
                     if (!isValid) {
-                        fs.unlinkSync(destination);
                         throw new Error('Checksum verification failed');
                     }
                     console.log(`[${this.serviceName}] Checksum verified successfully`);
                 }
                 
+                await fsPromises.rename(partialPath, destination);
                 return result;
             } catch (error) {
+                await fsPromises.unlink(partialPath).catch(() => {});
                 if (attempt === maxRetries) {
                     throw error;
                 }
@@ -443,13 +453,86 @@ class WhisperService extends EventEmitter {
         }
 
         const modelPath = await this.getModelPath(modelId);
-        try {
-            await fsPromises.access(modelPath, fs.constants.R_OK);
+        const check = await this.verifyModelFile(modelId, modelPath);
+        if (check.valid) {
             console.log(`[WhisperService] Model ${modelId} already available at: ${modelPath}`);
-        } catch (error) {
-            console.log(`[WhisperService] Model ${modelId} not found, downloading...`);
-            await this.downloadModel(modelId);
+            return;
         }
+
+        if (check.reason === 'missing') {
+            console.log(`[WhisperService] Model ${modelId} not found, downloading...`);
+        } else {
+            console.warn(`[WhisperService] Model ${modelId} at ${modelPath} is invalid (${check.reason}), deleting and re-downloading...`);
+            await this.removeModelFile(modelPath);
+        }
+        await this.downloadModel(modelId);
+    }
+
+    /**
+     * Check that a model file on disk is complete: it must exist, be at least the
+     * model's plausible minimum size, and (when a sha256 is known) hash to the
+     * expected value. A successful hash is recorded in a `<model>.verified`
+     * marker keyed on size + mtime so later calls do not re-read gigabytes.
+     * @returns {Promise<{valid: boolean, reason?: 'missing'|'too-small'|'checksum-mismatch'}>}
+     */
+    async verifyModelFile(modelId, modelPath) {
+        let stat;
+        try {
+            stat = await fsPromises.stat(modelPath);
+        } catch (error) {
+            return { valid: false, reason: 'missing' };
+        }
+
+        const minBytes = this.availableModels[modelId]?.minBytes || 0;
+        if (stat.size < minBytes) {
+            return { valid: false, reason: 'too-small' };
+        }
+
+        const expectedChecksum = DOWNLOAD_CHECKSUMS.whisper.models[modelId]?.sha256;
+        if (!expectedChecksum) {
+            return { valid: true };
+        }
+
+        const marker = await this.readVerifiedMarker(modelPath);
+        if (marker && marker.sha256 === expectedChecksum && marker.size === stat.size && marker.mtimeMs === stat.mtimeMs) {
+            return { valid: true };
+        }
+
+        const isValid = await this.verifyChecksum(modelPath, expectedChecksum);
+        if (!isValid) {
+            return { valid: false, reason: 'checksum-mismatch' };
+        }
+        await this.writeVerifiedMarker(modelPath, expectedChecksum, stat);
+        return { valid: true };
+    }
+
+    verifiedMarkerPath(modelPath) {
+        return `${modelPath}.verified`;
+    }
+
+    async readVerifiedMarker(modelPath) {
+        try {
+            return JSON.parse(await fsPromises.readFile(this.verifiedMarkerPath(modelPath), 'utf8'));
+        } catch (error) {
+            return null;
+        }
+    }
+
+    async writeVerifiedMarker(modelPath, sha256, stat = null) {
+        try {
+            const s = stat || await fsPromises.stat(modelPath);
+            await fsPromises.writeFile(
+                this.verifiedMarkerPath(modelPath),
+                JSON.stringify({ sha256, size: s.size, mtimeMs: s.mtimeMs })
+            );
+        } catch (error) {
+            console.warn(`[WhisperService] Could not write verified marker for ${modelPath}:`, error.message);
+        }
+    }
+
+    async removeModelFile(modelPath) {
+        await fsPromises.unlink(modelPath).catch(() => {});
+        await fsPromises.unlink(this.verifiedMarkerPath(modelPath)).catch(() => {});
     }
 
     async downloadModel(modelId) {
@@ -475,6 +558,9 @@ class WhisperService extends EventEmitter {
             }
         });
         
+        if (checksumInfo?.sha256) {
+            await this.writeVerifiedMarker(modelPath, checksumInfo.sha256);
+        }
         console.log(`[WhisperService] Model ${modelId} downloaded successfully`);
         this.emit('model-download-complete', { modelId });
     }
@@ -591,23 +677,25 @@ class WhisperService extends EventEmitter {
 
         const models = [];
         for (const [modelId, modelInfo] of Object.entries(this.availableModels)) {
+            let installed = false;
             try {
                 const modelPath = await this.getModelPath(modelId);
-                await fsPromises.access(modelPath, fs.constants.R_OK);
-                models.push({
-                    id: modelId,
-                    name: modelInfo.name,
-                    size: modelInfo.size,
-                    installed: true
-                });
+                const check = await this.verifyModelFile(modelId, modelPath);
+                installed = check.valid;
+                if (!installed && check.reason !== 'missing') {
+                    // A partial or corrupt file is not an install; drop it so the UI offers a fresh download.
+                    console.warn(`[WhisperService] Model ${modelId} at ${modelPath} is invalid (${check.reason}), removing`);
+                    await this.removeModelFile(modelPath);
+                }
             } catch (error) {
-                models.push({
-                    id: modelId,
-                    name: modelInfo.name,
-                    size: modelInfo.size,
-                    installed: false
-                });
+                console.warn(`[WhisperService] Could not check model ${modelId}:`, error.message);
             }
+            models.push({
+                id: modelId,
+                name: modelInfo.name,
+                size: modelInfo.size,
+                installed
+            });
         }
         return models;
     }
@@ -875,3 +963,4 @@ WhisperService.prototype.verifyInstallation = async function() {
 // Export singleton instance
 const whisperService = new WhisperService();
 module.exports = whisperService;
+module.exports.WhisperService = WhisperService;
