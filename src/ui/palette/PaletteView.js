@@ -25,7 +25,10 @@ export class PaletteView extends LitElement {
     static styles = css`
         * { font-family: 'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
             box-sizing: border-box; user-select: none; }
-        :host { display: block; width: 100%; height: 100%; color: white; }
+        /* 100vh, not 100%: the host page gives body no definite height, so a percentage
+           resolves to auto, the container grows to its content, and the whole document
+           scrolls instead of .list (search bar scrolls away, wrap-around lands short). */
+        :host { display: block; width: 100%; height: 100vh; color: white; }
 
         .container {
             display: flex; flex-direction: column; height: 100%;
@@ -44,7 +47,7 @@ export class PaletteView extends LitElement {
         .search input::placeholder { color: rgba(255, 255, 255, 0.4); }
         .hint { font-size: 10px; color: rgba(255, 255, 255, 0.4); }
 
-        .list { flex: 1; overflow-y: auto; padding: 6px; }
+        .list { flex: 1; min-height: 0; overflow-y: auto; padding: 6px; }
         .row {
             display: flex; align-items: center; justify-content: space-between;
             padding: 7px 10px; border-radius: 7px; font-size: 12.5px; cursor: default;
