@@ -14,6 +14,7 @@ export class AskView extends LitElement {
         headerText: { type: String },
         headerAnimating: { type: Boolean },
         isStreaming: { type: Boolean },
+        hasPendingScreenshot: { type: Boolean },
     };
 
     static styles = css`
@@ -531,6 +532,21 @@ export class AskView extends LitElement {
             outline: none;
         }
 
+        .screenshot-chip {
+            display: flex;
+            align-items: center;
+            gap: 5px;
+            flex-shrink: 0;
+            height: 28px;
+            padding: 0 10px;
+            border-radius: 14px;
+            background: rgba(255, 255, 255, 0.12);
+            color: rgba(255, 255, 255, 0.85);
+            font-size: 12px;
+            font-family: 'Helvetica Neue', sans-serif;
+            white-space: nowrap;
+        }
+
         .response-line h1,
         .response-line h2,
         .response-line h3,
@@ -721,6 +737,7 @@ export class AskView extends LitElement {
         this.headerText = 'AI Response';
         this.headerAnimating = false;
         this.isStreaming = false;
+        this.hasPendingScreenshot = false;
 
         this.marked = null;
         this.hljs = null;
@@ -791,6 +808,7 @@ export class AskView extends LitElement {
                 this.currentQuestion = newState.currentQuestion;
                 this.isLoading       = newState.isLoading;
                 this.isStreaming     = newState.isStreaming;
+                this.hasPendingScreenshot = !!newState.hasPendingScreenshot;
               
                 const wasHidden = !this.showTextInput;
                 this.showTextInput = newState.showTextInput;
@@ -1382,6 +1400,9 @@ export class AskView extends LitElement {
 
                 <!-- Text Input Container -->
                 <div class="text-input-container ${!hasResponse ? 'no-response' : ''} ${!this.showTextInput ? 'hidden' : ''}">
+                    ${this.hasPendingScreenshot
+                        ? html`<span class="screenshot-chip" title="Captured when you pressed the screenshot shortcut. Sent with your next question.">📷 Screen attached</span>`
+                        : ''}
                     <input
                         type="text"
                         id="textInput"

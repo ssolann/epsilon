@@ -127,6 +127,10 @@ async function captureScreenshot(options = {}) {
 class AskService {
     constructor() {
         this.abortController = null;
+        // Set by the "Take screenshot" shortcut; consumed by the next sendMessage
+        // instead of the automatic capture, so the user gets the screen as it was
+        // before the Ask window appeared over it.
+        this.pendingScreenshot = null;
         this.state = {
             isVisible: false,
             isLoading: false,
@@ -134,6 +138,7 @@ class AskService {
             currentQuestion: '',
             currentResponse: '',
             showTextInput: true,
+            hasPendingScreenshot: false,
         };
         console.log('[AskService] Service instance created.');
     }
@@ -176,11 +181,34 @@ class AskService {
         }
     }
 
+    /**
+     * "Take screenshot" shortcut: capture the screen now, open Ask with the input
+     * visible, and attach the capture to the next question.
+     */
+    async captureManualScreenshot() {
+        const result = await captureScreenshot({ quality: 'medium' });
+        if (!result.success) {
+            console.error('[AskService] Manual screenshot failed:', result.error);
+            return result;
+        }
+        this.pendingScreenshot = { base64: result.base64, timestamp: Date.now() };
+        console.log('[AskService] Manual screenshot captured; it will go with the next question');
+
+        const askWindow = getWindowPool()?.get('ask');
+        if (!(askWindow && !askWindow.isDestroyed() && askWindow.isVisible())) {
+            internalBridge.emit('window:requestVisibility', { name: 'ask', visible: true });
+        }
+        this.state = { ...this.state, isVisible: true, showTextInput: true, hasPendingScreenshot: true };
+        this._broadcastState();
+        return { success: true };
+    }
+
     async closeAskWindow () {
             if (this.abortController) {
                 this.abortController.abort('Window closed by user');
                 this.abortController = null;
             }
+            this.pendingScreenshot = null;
     
             this.state = {
                 isVisible      : false,
@@ -189,6 +217,7 @@ class AskService {
                 currentQuestion: '',
                 currentResponse: '',
                 showTextInput  : true,
+                hasPendingScreenshot: false,
             };
             this._broadcastState();
     
@@ -225,6 +254,7 @@ class AskService {
             currentQuestion: userPrompt,
             currentResponse: '',
             showTextInput: false,
+            hasPendingScreenshot: false,
         };
         this._broadcastState();
 
@@ -250,8 +280,15 @@ class AskService {
             }
             console.log(`[AskService] Using model: ${modelInfo.model} for provider: ${modelInfo.provider}`);
 
-            const screenshotResult = await captureScreenshot({ quality: 'medium' });
-            const screenshotBase64 = screenshotResult.success ? screenshotResult.base64 : null;
+            let screenshotBase64 = null;
+            if (this.pendingScreenshot) {
+                screenshotBase64 = this.pendingScreenshot.base64;
+                this.pendingScreenshot = null;
+                console.log('[AskService] Using the manually captured screenshot');
+            } else {
+                const screenshotResult = await captureScreenshot({ quality: 'medium' });
+                screenshotBase64 = screenshotResult.success ? screenshotResult.base64 : null;
+            }
 
             const conversationHistory = this._formatConversationForPrompt(conversationHistoryRaw);
 
