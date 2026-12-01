@@ -5,18 +5,6 @@ const commonSystemShortcuts = new Set([
     'Ctrl+Q', 'Ctrl+W', 'Ctrl+A', 'Ctrl+S', 'Ctrl+Z', 'Ctrl+X', 'Ctrl+C', 'Ctrl+V', 'Ctrl+P', 'Ctrl+F', 'Ctrl+G', 'Ctrl+H', 'Ctrl+M', 'Ctrl+N', 'Ctrl+O', 'Ctrl+T'
 ]);
 
-const displayNameMap = {
-    togglePalette: 'Command Palette',
-    toggleListen: 'Start / Stop Listening',
-    toggleSettings: 'Open / Close Settings',
-    toggleAutoHide: 'Auto-hide on Screen Share',
-    nextStep: 'Ask Anything',
-    moveUp: 'Move Up Window',
-    moveDown: 'Move Down Window',
-    scrollUp: 'Scroll Up Response',
-    scrollDown: 'Scroll Down Response',
-  };
-
 export class ShortcutSettingsView extends LitElement {
     static styles = css`
         * { font-family:'Helvetica Neue',-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;
@@ -103,6 +91,7 @@ export class ShortcutSettingsView extends LitElement {
     constructor() {
         super();
         this.shortcuts = {};
+        this.labels = {};
         this.feedback = {};
         this.isLoading = true;
         this.capturingKey = null;
@@ -111,8 +100,9 @@ export class ShortcutSettingsView extends LitElement {
     connectedCallback() {
         super.connectedCallback();
         if (!window.api) return;
-        this.loadShortcutsHandler = (event, keybinds) => {
+        this.loadShortcutsHandler = (event, keybinds, labels) => {
             this.shortcuts = keybinds;
+            this.labels = labels || {};
             this.isLoading = false;
         };
         window.api.shortcutSettingsView.onLoadShortcuts(this.loadShortcutsHandler);
@@ -202,8 +192,8 @@ export class ShortcutSettingsView extends LitElement {
     }
 
     formatShortcutName(name) {
-        if (displayNameMap[name]) {
-            return displayNameMap[name];
+        if (this.labels[name]) {
+            return this.labels[name];
         }
         const result = name.replace(/([A-Z])/g, " $1");
         return result.charAt(0).toUpperCase() + result.slice(1);

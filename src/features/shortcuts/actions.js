@@ -5,40 +5,84 @@
  * registration, the command palette, and the shortcut editor all read from
  * this table so they can never drift apart.
  *
+ * The first `CORE_ORDER.length` rows are the core set, in the order the
+ * Keyboard Shortcuts page shows them. The rest are Epsilon-only extras and
+ * are listed under a second group.
+ *
  * @typedef {object} Action
  * @property {string} id        stable key used in the keybinds store
  * @property {string} label     human label shown in the palette and editor
  * @property {string} mac       default accelerator on macOS
  * @property {string} win       default accelerator on Windows/Linux
+ * @property {'core'|'epsilon'} group  which section of the shortcuts page
  * @property {boolean} [inPalette=true]  false hides the row from the palette
  */
 
 /** @type {Action[]} */
 const ACTIONS = [
-    { id: 'togglePalette',     label: 'Command palette',            mac: 'Cmd+K',          win: 'Ctrl+K', inPalette: false },
-    { id: 'nextStep',          label: 'Ask anything',               mac: 'Cmd+Enter',      win: 'Ctrl+Enter' },
-    { id: 'toggleListen',      label: 'Start / stop listening',     mac: 'Cmd+L',          win: 'Ctrl+L' },
-    { id: 'toggleSettings',    label: 'Open / close settings',      mac: 'Cmd+,',          win: 'Ctrl+,' },
-    { id: 'toggleVisibility',  label: 'Show / hide overlay',        mac: 'Cmd+\\',         win: 'Ctrl+\\' },
-    { id: 'toggleAutoHide',    label: 'Auto-hide on screen share',  mac: 'Cmd+Shift+H',    win: 'Ctrl+Shift+H' },
-    { id: 'toggleClickThrough',label: 'Toggle click-through',       mac: 'Cmd+M',          win: 'Ctrl+M' },
-    { id: 'manualScreenshot',  label: 'Take screenshot',            mac: 'Cmd+Shift+S',    win: 'Ctrl+Shift+S' },
-    { id: 'previousResponse',  label: 'Previous response',          mac: 'Cmd+[',          win: 'Ctrl+[' },
-    { id: 'nextResponse',      label: 'Next response',              mac: 'Cmd+]',          win: 'Ctrl+]' },
-    { id: 'scrollUp',          label: 'Scroll response up',         mac: 'Cmd+Shift+Up',   win: 'Ctrl+Shift+Up' },
-    { id: 'scrollDown',        label: 'Scroll response down',       mac: 'Cmd+Shift+Down', win: 'Ctrl+Shift+Down' },
-    { id: 'moveUp',            label: 'Move overlay up',            mac: 'Cmd+Up',         win: 'Ctrl+Up' },
-    { id: 'moveDown',          label: 'Move overlay down',          mac: 'Cmd+Down',       win: 'Ctrl+Down' },
-    { id: 'moveLeft',          label: 'Move overlay left',          mac: 'Cmd+Left',       win: 'Ctrl+Left' },
-    { id: 'moveRight',         label: 'Move overlay right',         mac: 'Cmd+Right',      win: 'Ctrl+Right' },
+    // --- core (reference order) ---
+    { id: 'toggleVisibility',  label: 'Toggle visibility of Epsilon',           mac: 'Cmd+\\',         win: 'Ctrl+\\',         group: 'core' },
+    { id: 'nextStep',          label: 'Ask Epsilon about your screen or audio', mac: 'Cmd+Enter',      win: 'Ctrl+Enter',      group: 'core' },
+    { id: 'newChat',           label: 'Start a new chat',                       mac: 'Cmd+R',          win: 'Ctrl+R',          group: 'core' },
+    { id: 'toggleSettings',    label: 'Open Epsilon settings',                  mac: 'Cmd+,',          win: 'Ctrl+,',          group: 'core' },
+    { id: 'toggleListen',      label: 'Start or stop an Epsilon session',       mac: 'Cmd+Shift+\\',   win: 'Ctrl+Shift+\\',   group: 'core' },
+    { id: 'moveUp',            label: 'Move the window position up',            mac: 'Cmd+Up',         win: 'Ctrl+Up',         group: 'core' },
+    { id: 'moveDown',          label: 'Move the window position down',          mac: 'Cmd+Down',       win: 'Ctrl+Down',       group: 'core' },
+    { id: 'moveLeft',          label: 'Move the window position left',          mac: 'Cmd+Left',       win: 'Ctrl+Left',       group: 'core' },
+    { id: 'moveRight',         label: 'Move the window position right',         mac: 'Cmd+Right',      win: 'Ctrl+Right',      group: 'core' },
+    { id: 'scrollUp',          label: 'Scroll the response window up',          mac: 'Cmd+Shift+Up',   win: 'Ctrl+Shift+Up',   group: 'core' },
+    { id: 'scrollDown',        label: 'Scroll the response window down',        mac: 'Cmd+Shift+Down', win: 'Ctrl+Shift+Down', group: 'core' },
+    // --- Epsilon extras ---
+    { id: 'togglePalette',     label: 'Command palette',                        mac: 'Cmd+K',          win: 'Ctrl+K',          group: 'epsilon', inPalette: false },
+    { id: 'manualScreenshot',  label: 'Take a screenshot for Ask',              mac: 'Cmd+Shift+S',    win: 'Ctrl+Shift+S',    group: 'epsilon' },
+    { id: 'previousResponse',  label: 'Previous response',                      mac: 'Cmd+[',          win: 'Ctrl+[',          group: 'epsilon' },
+    { id: 'nextResponse',      label: 'Next response',                          mac: 'Cmd+]',          win: 'Ctrl+]',          group: 'epsilon' },
+    { id: 'toggleAutoHide',    label: 'Auto-hide on screen share',              mac: 'Cmd+Shift+H',    win: 'Ctrl+Shift+H',    group: 'epsilon' },
+    { id: 'toggleClickThrough',label: 'Toggle click-through',                   mac: 'Cmd+M',          win: 'Ctrl+M',          group: 'epsilon' },
 ];
+
+/** Core action ids in display order. */
+const CORE_ORDER = ACTIONS.filter(a => a.group === 'core').map(a => a.id);
+
+/**
+ * Defaults that were shipped before and have since changed. A saved keybind
+ * that still equals one of these is a user who never customised it, so it
+ * follows the new default.
+ */
+const LEGACY_DEFAULTS = [
+    { id: 'toggleListen', mac: 'Cmd+L', win: 'Ctrl+L' },
+];
+
+function platformKey(platform) {
+    return platform === 'darwin' ? 'mac' : 'win';
+}
 
 /** Default accelerator per action id for a platform ('darwin' or anything else). */
 function defaultKeybinds(platform) {
-    const key = platform === 'darwin' ? 'mac' : 'win';
+    const key = platformKey(platform);
     const out = {};
     for (const action of ACTIONS) out[action.id] = action[key];
     return out;
+}
+
+/**
+ * Rewrites saved keybinds that still sit on a retired default. Does not add
+ * missing ids (loadKeybinds fills those) and does not mutate the input.
+ * @param {Record<string,string>} saved  id -> accelerator
+ * @returns {{ keybinds: Record<string,string>, changed: boolean }}
+ */
+function migrateKeybinds(saved = {}, platform) {
+    const key = platformKey(platform);
+    const keybinds = { ...saved };
+    let changed = false;
+    for (const legacy of LEGACY_DEFAULTS) {
+        if (keybinds[legacy.id] === legacy[key]) {
+            const current = ACTIONS.find(a => a.id === legacy.id);
+            keybinds[legacy.id] = current[key];
+            changed = true;
+        }
+    }
+    return { keybinds, changed };
 }
 
 function labelFor(id) {
@@ -70,4 +114,4 @@ function filterActions(items, query) {
     });
 }
 
-module.exports = { ACTIONS, defaultKeybinds, labelFor, paletteItems, filterActions };
+module.exports = { ACTIONS, CORE_ORDER, defaultKeybinds, migrateKeybinds, labelFor, paletteItems, filterActions };

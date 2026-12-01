@@ -131,6 +131,8 @@ class AskService {
         // instead of the automatic capture, so the user gets the screen as it was
         // before the Ask window appeared over it.
         this.pendingScreenshot = null;
+        // Session the current thread writes to; cleared by startNewChat.
+        this.currentSessionId = null;
         this.state = {
             isVisible: false,
             isLoading: false,
@@ -203,6 +205,45 @@ class AskService {
         return { success: true };
     }
 
+    /**
+     * Start a fresh thread: stop any stream, drop the pending screenshot, end
+     * the current ask session so the next question opens a new one, and show
+     * the window with an empty input. A running listen session is left alone.
+     */
+    async startNewChat() {
+        if (this.abortController) {
+            this.abortController.abort('New chat started.');
+            this.abortController = null;
+        }
+        this.pendingScreenshot = null;
+
+        if (this.currentSessionId) {
+            try {
+                const session = await sessionRepository.getById(this.currentSessionId);
+                if (session && session.session_type === 'ask' && !session.ended_at) {
+                    await sessionRepository.end(this.currentSessionId);
+                    console.log(`[AskService] Ended ask session ${this.currentSessionId} for a new chat.`);
+                }
+            } catch (error) {
+                console.error('[AskService] Failed to end the current ask session:', error);
+            }
+            this.currentSessionId = null;
+        }
+
+        this.state = {
+            isVisible      : true,
+            isLoading      : false,
+            isStreaming    : false,
+            currentQuestion: '',
+            currentResponse: '',
+            showTextInput  : true,
+            hasPendingScreenshot: false,
+        };
+        this._broadcastState();
+        internalBridge.emit('window:requestVisibility', { name: 'ask', visible: true });
+        return { success: true };
+    }
+
     async closeAskWindow () {
             if (this.abortController) {
                 this.abortController.abort('Window closed by user');
@@ -271,6 +312,7 @@ class AskService {
             console.log(`[AskService] 🤖 Processing message (${userPrompt.trim().length} chars)`);
 
             sessionId = await sessionRepository.getOrCreateActive('ask');
+            this.currentSessionId = sessionId;
             await askRepository.addAiMessage({ sessionId, role: 'user', content: userPrompt.trim() });
             console.log(`[AskService] DB: Saved user prompt to session ${sessionId}`);
             
