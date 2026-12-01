@@ -2,7 +2,7 @@ const { globalShortcut, screen } = require('electron');
 const shortcutsRepository = require('./repositories');
 const internalBridge = require('../../bridge/internalBridge');
 const askService = require('../ask/askService');
-const { defaultKeybinds, paletteItems, labelFor } = require('./actions');
+const { defaultKeybinds, migrateKeybinds, paletteItems, labelFor } = require('./actions');
 
 
 class ShortcutsService {
@@ -73,13 +73,18 @@ class ShortcutsService {
             return defaults;
         }
 
-        const keybinds = {};
+        const saved = {};
         keybindsArray.forEach(k => {
-            keybinds[k.action] = k.accelerator;
+            saved[k.action] = k.accelerator;
         });
 
+        // Retired defaults follow the new default; customised keys are left alone.
+        const migrated = migrateKeybinds(saved, process.platform);
+        const keybinds = migrated.keybinds;
+        let needsUpdate = migrated.changed;
+        if (migrated.changed) console.log('[Shortcuts] Migrated keybinds off retired defaults.');
+
         const defaults = this.getDefaultKeybinds();
-        let needsUpdate = false;
         for (const action in defaults) {
             if (!keybinds[action]) {
                 keybinds[action] = defaults[action];
@@ -178,6 +183,9 @@ class ShortcutsService {
                 break;
             case 'nextStep':
                 callback = () => askService.toggleAskButton(true);
+                break;
+            case 'newChat':
+                callback = () => askService.startNewChat();
                 break;
             case 'scrollUp':
                 callback = () => {
@@ -295,7 +303,10 @@ class ShortcutsService {
 
         if (registerOnlyToggleVisibility) {
             if (keybinds.toggleVisibility) {
-                globalShortcut.register(keybinds.toggleVisibility, () => this.toggleAllWindowsVisibility());
+                globalShortcut.register(keybinds.toggleVisibility, () => {
+                    console.log(`[Shortcuts] ${keybinds.toggleVisibility} -> toggleVisibility (hidden state)`);
+                    this.toggleAllWindowsVisibility();
+                });
             }
             console.log('[Shortcuts] registerOnlyToggleVisibility, only toggleVisibility shortcut is registered.');
             return;
@@ -341,7 +352,10 @@ class ShortcutsService {
             const callback = this.getActionHandler(action);
             if (callback) {
                 try {
-                    const ok = globalShortcut.register(accelerator, callback);
+                    const ok = globalShortcut.register(accelerator, () => {
+                        console.log(`[Shortcuts] ${accelerator} -> ${action}`);
+                        return callback();
+                    });
                     if (!ok) console.warn(`[Shortcuts] OS refused to register "${action}" (${accelerator}); another app may own it.`);
                 } catch(e) {
                     console.error(`[Shortcuts] Failed to register shortcut for "${action}" (${accelerator}):`, e.message);

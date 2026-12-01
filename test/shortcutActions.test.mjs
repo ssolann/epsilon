@@ -38,13 +38,13 @@ describe('defaultKeybinds', () => {
     it('uses Cmd on darwin and Ctrl elsewhere', () => {
         expect(defaultKeybinds('darwin').togglePalette).toBe('Cmd+K');
         expect(defaultKeybinds('win32').togglePalette).toBe('Ctrl+K');
-        expect(defaultKeybinds('linux').toggleListen).toBe('Ctrl+L');
+        expect(defaultKeybinds('linux').toggleListen).toBe('Ctrl+Shift+\\');
     });
 });
 
 describe('labelFor', () => {
     it('returns the label, or the id for unknown ids', () => {
-        expect(labelFor('toggleListen')).toBe('Start / stop listening');
+        expect(labelFor('toggleListen')).toBe('Start or stop an Epsilon session');
         expect(labelFor('nope')).toBe('nope');
     });
 });
@@ -59,7 +59,7 @@ describe('paletteItems', () => {
 
     it('keeps table order', () => {
         const ids = paletteItems().map(i => i.id);
-        expect(ids.slice(0, 3)).toEqual(['nextStep', 'toggleListen', 'toggleSettings']);
+        expect(ids.slice(0, 4)).toEqual(['toggleVisibility', 'nextStep', 'newChat', 'toggleSettings']);
     });
 });
 
