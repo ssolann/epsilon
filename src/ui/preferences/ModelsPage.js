@@ -32,9 +32,9 @@ export class PreferencesModelsPage extends LitElement {
         h2:first-of-type { margin-top: 0; }
         .status { font-size: 13px; color: var(--pref-text-2); }
         .status.on { color: var(--pref-text); }
-        .keyform { display: flex; align-items: center; gap: 8px; }
+        .keyform { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
         .keyform input {
-            width: 220px;
+            width: min(240px, 34vw);
             height: 28px;
             padding: 0 12px;
             border: none;
@@ -319,22 +319,28 @@ export class PreferencesModelsPage extends LitElement {
         }
     }
 
+    /**
+     * One provider's key. A provider without a key shows its field straight
+     * away, as the old menu did; a saved key shows its status with Replace
+     * and Remove, and Replace opens the same field.
+     */
     renderCloud(row) {
-        const open = this.editing === row.id;
+        const open = !row.configured || this.editing === row.id;
         const busy = this.busy === row.id;
+        const models = [row.llmCount ? `${row.llmCount} answer model${row.llmCount === 1 ? '' : 's'}` : '', row.sttCount ? `${row.sttCount} transcription model${row.sttCount === 1 ? '' : 's'}` : ''].filter(Boolean).join(', ');
         return html`
-            <pref-row icon="cloud" heading=${row.name} subtitle=${row.configured ? 'Key saved on this Mac' : 'Add a key to use its models'}>
+            <pref-row icon="cloud" heading=${row.name} subtitle=${row.configured ? `Key saved on this Mac. ${models}` : models}>
                 <div class="stack">
                     ${open ? html`
                         <form class="keyform" @submit=${e => { e.preventDefault(); this.saveKey(row.id); }}>
-                            <input id="key-${row.id}" type="password" placeholder="API key" autocomplete="off" aria-label="${row.name} API key" ?disabled=${busy} />
+                            <input id="key-${row.id}" type="password" placeholder="${row.name} API key" autocomplete="off" aria-label="${row.name} API key" ?disabled=${busy} />
                             <pref-button primary ?disabled=${busy} @click=${() => this.saveKey(row.id)}>${busy ? 'Checking' : 'Save'}</pref-button>
-                            <pref-button ?disabled=${busy} @click=${() => { this.editing = null; this._note(row.id, ''); }}>Cancel</pref-button>
+                            ${row.configured ? html`<pref-button ?disabled=${busy} @click=${() => { this.editing = null; this._note(row.id, ''); }}>Cancel</pref-button>` : nothing}
                         </form>` : html`
                         <div class="keyform">
-                            <span class="status ${row.configured ? 'on' : ''}">${providerStatus(row)}</span>
-                            <pref-button ?disabled=${busy} @click=${() => { this.editing = row.id; this.updateComplete.then(() => this.shadowRoot.querySelector(`#key-${row.id}`)?.focus()); }}>${row.configured ? 'Replace' : 'Add key'}</pref-button>
-                            ${row.configured ? html`<pref-button ?disabled=${busy} @click=${() => this.removeKey(row.id)}>Remove</pref-button>` : nothing}
+                            <span class="status on">${providerStatus(row)}</span>
+                            <pref-button ?disabled=${busy} @click=${() => { this.editing = row.id; this.updateComplete.then(() => this.shadowRoot.querySelector(`#key-${row.id}`)?.focus()); }}>Replace</pref-button>
+                            <pref-button ?disabled=${busy} @click=${() => this.removeKey(row.id)}>Remove</pref-button>
                         </div>`}
                     ${this.notes[row.id] ? html`<pref-note kind="error">${this.notes[row.id]}</pref-note>` : nothing}
                 </div>
@@ -359,6 +365,10 @@ export class PreferencesModelsPage extends LitElement {
         return html`
             ${this.loadError ? html`<pref-card><pref-row icon="info" heading=${this.loadError}><pref-button @click=${() => this.load()}>Retry</pref-button></pref-row></pref-card>` : nothing}
 
+            <h2>API keys</h2>
+            <pref-card>${groups.cloud.map(row => this.renderCloud(row))}</pref-card>
+            <p class="hint">Keys stay on this Mac, encrypted with a key from your keychain, and go only to the provider they belong to</p>
+
             <h2>In use</h2>
             <pref-card>
                 <pref-row icon="messageCircle" heading="Answers" subtitle=${noProviders ? 'Add a provider below to choose a model' : 'The model that answers your questions'}>
@@ -374,9 +384,6 @@ export class PreferencesModelsPage extends LitElement {
                     </div>
                 </pref-row>
             </pref-card>
-
-            <h2>Cloud providers</h2>
-            <pref-card>${groups.cloud.map(row => this.renderCloud(row))}</pref-card>
 
             <h2>On this Mac</h2>
             <pref-card>${groups.local.map(row => this.renderLocal(row))}</pref-card>

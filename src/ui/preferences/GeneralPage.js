@@ -131,10 +131,21 @@ export class PreferencesGeneralPage extends LitElement {
             </div>`;
     }
 
+    _goToModels() {
+        this.dispatchEvent(new CustomEvent('navigate', { detail: { page: 'models' }, bubbles: true, composed: true }));
+    }
+
     render() {
         const version = this.info?.version || '';
         const loginSubtitle = isMac ? 'Start Epsilon when you log in to your Mac' : 'Start Epsilon when you sign in';
         return html`
+            <h2>Models</h2>
+            <pref-card>
+                <pref-row icon="key" heading="API keys and models" subtitle="Add provider keys, run local models, and choose which model answers">
+                    <pref-button @click=${this._goToModels}>Open Models</pref-button>
+                </pref-row>
+            </pref-card>
+
             <h2>Software update</h2>
             <pref-card>
                 <pref-row icon="download" heading="Epsilon" subtitle=${version ? `Version ${version}` : 'Reading version'} class="version">

@@ -74,7 +74,7 @@ export class PrefRow extends LitElement {
         .text { flex: 1 1 auto; min-width: 0; }
         .title { font-size: 15px; font-weight: 500; color: var(--pref-text); }
         .subtitle { margin-top: 2px; font-size: 13px; color: var(--pref-text-2); }
-        .trailing { flex: 0 0 auto; display: flex; align-items: center; gap: 8px; max-width: 60%; }
+        .trailing { flex: 0 1 auto; display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; max-width: 64%; min-width: 0; }
     `];
     render() {
         return html`
