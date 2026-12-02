@@ -1,8 +1,7 @@
 import { html, css, LitElement } from '../assets/lit-core-2.7.4.min.js';
-import { SettingsView } from '../settings/SettingsView.js';
 import { ListenView } from '../listen/ListenView.js';
 import { AskView } from '../ask/AskView.js';
-import { ShortcutSettingsView } from '../settings/ShortCutSettingsView.js';
+import { PreferencesView } from '../preferences/PreferencesView.js';
 import { PaletteView } from '../palette/PaletteView.js';
 
 import '../listen/audioCore/renderer.js';
@@ -24,7 +23,7 @@ export class EpsilonApp extends LitElement {
             height: 100%;
         }
 
-        ask-view, settings-view, history-view, help-view, setup-view {
+        ask-view, history-view, help-view, setup-view {
             display: block;
             width: 100%;
             height: 100%;
@@ -138,15 +137,8 @@ export class EpsilonApp extends LitElement {
                 ></listen-view>`;
             case 'ask':
                 return html`<ask-view></ask-view>`;
-            case 'settings':
-                return html`<settings-view
-                    .selectedProfile=${this.selectedProfile}
-                    .selectedLanguage=${this.selectedLanguage}
-                    .onProfileChange=${profile => (this.selectedProfile = profile)}
-                    .onLanguageChange=${lang => (this.selectedLanguage = lang)}
-                ></settings-view>`;
-            case 'shortcut-settings':
-                return html`<shortcut-settings-view></shortcut-settings-view>`;
+            case 'preferences':
+                return html`<preferences-view></preferences-view>`;
             case 'palette':
                 return html`<palette-view></palette-view>`;
             case 'history':

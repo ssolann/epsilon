@@ -1,25 +1,18 @@
 import { html, css, LitElement } from '../assets/lit-core-2.7.4.min.js';
+import { overlayTokens } from '../styles/tokens.js';
 
 export class WelcomeHeader extends LitElement {
-    static styles = css`
-        :host {
-            display: block;
-            font-family:
-                'Inter',
-                -apple-system,
-                BlinkMacSystemFont,
-                'Segoe UI',
-                Roboto,
-                sans-serif;
-        }
+    static styles = [overlayTokens, css`
+        :host { display: block; }
         .container {
             width: 100%;
             box-sizing: border-box;
             height: auto;
-            padding: 24px 16px;
-            background: rgba(0, 0, 0, 0.64);
-            box-shadow: 0px 0px 0px 1.5px rgba(255, 255, 255, 0.64) inset;
-            border-radius: 16px;
+            padding: 24px 20px;
+            background: var(--band-bottom);
+            backdrop-filter: blur(24px) saturate(1.2);
+            box-shadow: 0 1px 0 rgba(255, 255, 255, 0.06) inset, 0 8px 24px rgba(0, 0, 0, 0.28);
+            border-radius: var(--radius-shell);
             flex-direction: column;
             justify-content: flex-start;
             align-items: flex-start;
@@ -34,10 +27,10 @@ export class WelcomeHeader extends LitElement {
             right: 16px;
             width: 20px;
             height: 20px;
-            background: rgba(255, 255, 255, 0.1);
+            background: transparent;
             border: none;
-            border-radius: 5px;
-            color: rgba(255, 255, 255, 0.7);
+            border-radius: 6px;
+            color: var(--text-2);
             cursor: pointer;
             display: flex;
             align-items: center;
@@ -48,10 +41,7 @@ export class WelcomeHeader extends LitElement {
             line-height: 1;
             padding: 0;
         }
-        .close-button:hover {
-            background: rgba(255, 255, 255, 0.2);
-            color: rgba(255, 255, 255, 0.9);
-        }
+        .close-button:hover { background: var(--hover); color: var(--text); }
         .header-section {
             flex-direction: column;
             justify-content: flex-start;
@@ -59,16 +49,8 @@ export class WelcomeHeader extends LitElement {
             gap: 4px;
             display: flex;
         }
-        .title {
-            color: white;
-            font-size: 18px;
-            font-weight: 700;
-        }
-        .subtitle {
-            color: white;
-            font-size: 14px;
-            font-weight: 500;
-        }
+        .title { color: var(--text); font-size: 17px; font-weight: 600; }
+        .subtitle { color: var(--text-2); font-size: 13px; font-weight: 400; }
         .option-card {
             width: 100%;
             justify-content: flex-start;
@@ -80,8 +62,8 @@ export class WelcomeHeader extends LitElement {
             width: 1px;
             align-self: stretch;
             position: relative;
-            background: #bebebe;
-            border-radius: 2px;
+            background: var(--hairline);
+            border-radius: 1px;
         }
         .option-content {
             flex: 1 1 0;
@@ -92,28 +74,23 @@ export class WelcomeHeader extends LitElement {
             display: inline-flex;
             min-width: 0;
         }
-        .option-title {
-            color: white;
-            font-size: 14px;
-            font-weight: 700;
-        }
+        .option-title { color: var(--text); font-size: 14px; font-weight: 500; }
         .option-description {
-            color: #dcdcdc;
+            color: var(--text-2);
             font-size: 12px;
             font-weight: 400;
             line-height: 18px;
-            letter-spacing: 0.12px;
             white-space: nowrap;
             overflow: hidden;
             text-overflow: ellipsis;
         }
         .action-button {
             -webkit-app-region: no-drag;
-            padding: 8px 10px;
-            background: rgba(132.6, 132.6, 132.6, 0.8);
-            box-shadow: 0px 2px 2px rgba(0, 0, 0, 0.16);
-            border-radius: 16px;
-            border: 1px solid rgba(255, 255, 255, 0.5);
+            height: 28px;
+            padding: 0 12px;
+            background: var(--text);
+            border-radius: 14px;
+            border: none;
             justify-content: center;
             align-items: center;
             gap: 6px;
@@ -121,14 +98,8 @@ export class WelcomeHeader extends LitElement {
             cursor: pointer;
             transition: background-color 0.2s;
         }
-        .action-button:hover {
-            background: rgba(150, 150, 150, 0.9);
-        }
-        .button-text {
-            color: white;
-            font-size: 12px;
-            font-weight: 600;
-        }
+        .action-button:hover { background: #fff; }
+        .button-text { color: #111; font-size: 12px; font-weight: 500; }
         .button-icon {
             width: 12px;
             height: 12px;
@@ -138,8 +109,8 @@ export class WelcomeHeader extends LitElement {
             justify-content: center;
         }
         .arrow-icon {
-            border: solid white;
-            border-width: 0 1.2px 1.2px 0;
+            border: solid #111;
+            border-width: 0 1.5px 1.5px 0;
             display: inline-block;
             padding: 3px;
             transform: rotate(-45deg);
@@ -148,17 +119,17 @@ export class WelcomeHeader extends LitElement {
         .footer {
             align-self: stretch;
             text-align: center;
-            color: #dcdcdc;
+            color: var(--text-2);
             font-size: 12px;
-            font-weight: 500;
-            line-height: 19.2px;
+            font-weight: 400;
+            line-height: 18px;
         }
         .footer-link {
             text-decoration: underline;
             cursor: pointer;
             -webkit-app-region: no-drag;
         }
-    `;
+    `];
 
     static properties = {
         apiKeyCallback: { type: Function },
@@ -198,7 +169,7 @@ export class WelcomeHeader extends LitElement {
                         </div>
                     </div>
                     <button class="action-button" @click=${this.apiKeyCallback}>
-                        <div class="button-text">Enter Your API Key</div>
+                        <div class="button-text">Connect a provider</div>
                         <div class="button-icon"><div class="arrow-icon"></div></div>
                     </button>
                 </div>

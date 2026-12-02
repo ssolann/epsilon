@@ -65,44 +65,18 @@ class WindowLayoutManager {
 
 
 
-    /**
-     * @returns {{x: number, y: number} | null}
-     */
-    calculateSettingsWindowPosition() {
-        const header = this.windowPool.get('header');
-        const settings = this.windowPool.get('settings');
-
-        if (!header || header.isDestroyed() || !settings || settings.isDestroyed()) {
-            return null;
-        }
-
-        const headerBounds = header.getBounds();
-        const settingsBounds = settings.getBounds();
-        const display = getCurrentDisplay(header);
-        const { x: workAreaX, y: workAreaY, width: screenWidth, height: screenHeight } = display.workArea;
-
-        const PAD = 5;
-        const buttonPadding = 170;
-
-        const x = headerBounds.x + headerBounds.width - settingsBounds.width + buttonPadding;
-        const y = headerBounds.y + headerBounds.height + PAD;
-
-        const clampedX = Math.max(workAreaX + 10, Math.min(workAreaX + screenWidth - settingsBounds.width - 10, x));
-        const clampedY = Math.max(workAreaY + 10, Math.min(workAreaY + screenHeight - settingsBounds.height - 10, y));
-
-        return { x: Math.round(clampedX), y: Math.round(clampedY) };
-    }
-
-
     calculateHeaderResize(header, { width, height }) {
         if (!header) return null;
         const currentBounds = header.getBounds();
         const centerX = currentBounds.x + currentBounds.width / 2;
         const newX = Math.round(centerX - width / 2);
         const display = getCurrentDisplay(header);
-        const { x: workAreaX, width: workAreaWidth } = display.workArea;
+        const { x: workAreaX, y: workAreaY, width: workAreaWidth, height: workAreaHeight } = display.workArea;
+        width = Math.min(width, workAreaWidth);
+        height = Math.min(height, workAreaHeight);
+        const clampedY = Math.max(workAreaY, Math.min(currentBounds.y, workAreaY + workAreaHeight - height));
         const clampedX = Math.max(workAreaX, Math.min(workAreaX + workAreaWidth - width, newX));
-        return { x: clampedX, y: currentBounds.y, width, height };
+        return { x: clampedX, y: clampedY, width, height };
     }
     
     calculateClampedPosition(header, { x: newX, y: newY }) {
@@ -236,23 +210,6 @@ class WindowLayoutManager {
         return { x, y, width: paletteBounds.width, height: paletteBounds.height };
     }
 
-    calculateShortcutSettingsWindowPosition() {
-        const header = this.windowPool.get('header');
-        const shortcutSettings = this.windowPool.get('shortcut-settings');
-        if (!header || !shortcutSettings) return null;
-    
-        const headerBounds = header.getBounds();
-        const shortcutBounds = shortcutSettings.getBounds();
-        const { workArea } = getCurrentDisplay(header);
-    
-        let newX = Math.round(headerBounds.x + (headerBounds.width / 2) - (shortcutBounds.width / 2));
-        let newY = Math.round(headerBounds.y);
-    
-        newX = Math.max(workArea.x, Math.min(newX, workArea.x + workArea.width - shortcutBounds.width));
-        newY = Math.max(workArea.y, Math.min(newY, workArea.y + workArea.height - shortcutBounds.height));
-    
-        return { x: newX, y: newY, width: shortcutBounds.width, height: shortcutBounds.height };
-    }
 
     calculateStepMovePosition(header, direction) {
         if (!header) return null;

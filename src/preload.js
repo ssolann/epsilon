@@ -103,24 +103,40 @@ contextBridge.exposeInMainWorld('api', {
     moveHeaderTo: (x, y) => ipcRenderer.invoke('move-header-to', x, y),
     sendHeaderAnimationFinished: (state) => ipcRenderer.send('header-animation-finished', state),
 
-    // Settings Window Management
-    cancelHideSettingsWindow: () => ipcRenderer.send('cancel-hide-settings-window'),
-    showSettingsWindow: () => ipcRenderer.send('show-settings-window'),
-    hideSettingsWindow: () => ipcRenderer.send('hide-settings-window'),
-    
-    // Generic invoke (for dynamic channel names)
-    // invoke: (channel, ...args) => ipcRenderer.invoke(channel, ...args),
+    // Composer actions
+    sendMessage: (text) => ipcRenderer.invoke('ask:sendQuestionFromAsk', text),
+    getAskState: () => ipcRenderer.invoke('ask:getState'),
+    collapseConversation: () => ipcRenderer.invoke('ask:closeAskWindow'),
+    expandConversation: () => ipcRenderer.invoke('ask:expandConversation'),
+    startNewChat: () => ipcRenderer.invoke('ask:newChat'),
+    stopResponse: () => ipcRenderer.invoke('ask:stop'),
+    setUseScreenContext: (enabled) => ipcRenderer.invoke('ask:setUseScreenContext', enabled),
+    getContentProtectionStatus: () => ipcRenderer.invoke('get-content-protection-status'),
+    setContentProtection: (enabled) => ipcRenderer.invoke('set-content-protection', enabled),
     sendListenButtonClick: (listenButtonText) => ipcRenderer.invoke('listen:changeSession', listenButtonText),
-    sendAskButtonClick: () => ipcRenderer.invoke('ask:toggleAskButton'),
+    isListenSessionActive: () => ipcRenderer.invoke('listen:isSessionActive'),
+    openPreferences: (page) => ipcRenderer.invoke('preferences:open-from-overlay', page),
+    openActivityPage: () => ipcRenderer.invoke('open-activity-page'),
+    getShortcuts: () => ipcRenderer.invoke('settings:getCurrentShortcuts'),
     sendToggleAllWindowsVisibility: () => ipcRenderer.invoke('shortcut:toggleAllWindowsVisibility'),
-    
+
     // Listeners
+    onAskStateUpdate: (callback) => ipcRenderer.on('ask:stateUpdate', callback),
+    removeOnAskStateUpdate: (callback) => ipcRenderer.removeListener('ask:stateUpdate', callback),
+    onContentProtectionChanged: (callback) => ipcRenderer.on('content-protection-changed', callback),
+    removeOnContentProtectionChanged: (callback) => ipcRenderer.removeListener('content-protection-changed', callback),
     onListenChangeSessionResult: (callback) => ipcRenderer.on('listen:changeSessionResult', callback),
     removeOnListenChangeSessionResult: (callback) => ipcRenderer.removeListener('listen:changeSessionResult', callback),
     onShortcutsUpdated: (callback) => ipcRenderer.on('shortcuts-updated', callback),
     removeOnShortcutsUpdated: (callback) => ipcRenderer.removeListener('shortcuts-updated', callback),
     onTriggerListen: (callback) => ipcRenderer.on('header:triggerListen', callback),
-    removeOnTriggerListen: (callback) => ipcRenderer.removeListener('header:triggerListen', callback)
+    removeOnTriggerListen: (callback) => ipcRenderer.removeListener('header:triggerListen', callback),
+    onSubmitRequested: (callback) => ipcRenderer.on('header:submit', callback),
+    removeOnSubmitRequested: (callback) => ipcRenderer.removeListener('header:submit', callback),
+    onNewChat: (callback) => ipcRenderer.on('header:newChat', callback),
+    removeOnNewChat: (callback) => ipcRenderer.removeListener('header:newChat', callback),
+    onFocusComposer: (callback) => ipcRenderer.on('header:focusComposer', callback),
+    removeOnFocusComposer: (callback) => ipcRenderer.removeListener('header:focusComposer', callback)
   },
 
   // src/ui/palette/PaletteView.js
@@ -158,8 +174,7 @@ contextBridge.exposeInMainWorld('api', {
     closeAskWindow: () => ipcRenderer.invoke('ask:closeAskWindow'),
     adjustWindowHeight: (winName, height) => ipcRenderer.invoke('adjust-window-height', { winName, height }),
     
-    // Message Handling
-    sendMessage: (text) => ipcRenderer.invoke('ask:sendQuestionFromAsk', text),
+    getState: () => ipcRenderer.invoke('ask:getState'),
 
     // Screenshot functionality
     captureScreenshot: (options) => ipcRenderer.invoke('ask:captureScreenshot', options),
@@ -171,14 +186,10 @@ contextBridge.exposeInMainWorld('api', {
     onAskStreamError: (callback) => ipcRenderer.on('ask-response-stream-error', callback),
     removeOnAskStreamError: (callback) => ipcRenderer.removeListener('ask-response-stream-error', callback),
 
-    // Listeners
-    onShowTextInput: (callback) => ipcRenderer.on('ask:showTextInput', callback),
-    removeOnShowTextInput: (callback) => ipcRenderer.removeListener('ask:showTextInput', callback),
-    
-    onScrollResponseUp: (callback) => ipcRenderer.on('aks:scrollResponseUp', callback),
-    removeOnScrollResponseUp: (callback) => ipcRenderer.removeListener('aks:scrollResponseUp', callback),
-    onScrollResponseDown: (callback) => ipcRenderer.on('aks:scrollResponseDown', callback),
-    removeOnScrollResponseDown: (callback) => ipcRenderer.removeListener('aks:scrollResponseDown', callback)
+    onScrollResponseUp: (callback) => ipcRenderer.on('scroll-response-up', callback),
+    removeOnScrollResponseUp: (callback) => ipcRenderer.removeListener('scroll-response-up', callback),
+    onScrollResponseDown: (callback) => ipcRenderer.on('scroll-response-down', callback),
+    removeOnScrollResponseDown: (callback) => ipcRenderer.removeListener('scroll-response-down', callback)
   },
 
   // src/ui/listen/ListenView.js
@@ -210,77 +221,68 @@ contextBridge.exposeInMainWorld('api', {
   },
 
   // src/ui/settings/SettingsView.js
-  settingsView: {
-    // User & Auth
-    getCurrentUser: () => ipcRenderer.invoke('get-current-user'),
-    openPersonalizePage: () => ipcRenderer.invoke('open-personalize-page'),
+  // src/ui/preferences/*
+  preferences: {
+    open: (page) => ipcRenderer.invoke('preferences:open', page),
+    close: () => ipcRenderer.invoke('preferences:close'),
+    returnToChat: () => ipcRenderer.invoke('preferences:return-to-chat'),
+    getAppInfo: () => ipcRenderer.invoke('app:get-info'),
+    checkForUpdates: () => ipcRenderer.invoke('update:check'),
+    quitApplication: () => ipcRenderer.invoke('quit-application'),
+    openExternal: (url) => ipcRenderer.invoke('open-external', url),
 
-    // Model & Provider Management
-    getModelSettings: () => ipcRenderer.invoke('settings:get-model-settings'), // Facade call
-    getProviderConfig: () => ipcRenderer.invoke('model:get-provider-config'),
-    getAllKeys: () => ipcRenderer.invoke('model:get-all-keys'),
-    getAvailableModels: (type) => ipcRenderer.invoke('model:get-available-models', type),
-    getSelectedModels: () => ipcRenderer.invoke('model:get-selected-models'),
-    validateKey: (data) => ipcRenderer.invoke('model:validate-key', data),
-    saveApiKey: (key) => ipcRenderer.invoke('model:save-api-key', key),
-    removeApiKey: (provider) => ipcRenderer.invoke('model:remove-api-key', provider),
-    setSelectedModel: (data) => ipcRenderer.invoke('model:set-selected-model', data),
-    
-    // Ollama Management
-    getOllamaStatus: () => ipcRenderer.invoke('ollama:get-status'),
-    ensureOllamaReady: () => ipcRenderer.invoke('ollama:ensure-ready'),
-    shutdownOllama: (graceful) => ipcRenderer.invoke('ollama:shutdown', graceful),
-    
-    // Whisper Management
-    getWhisperInstalledModels: () => ipcRenderer.invoke('whisper:get-installed-models'),
-    downloadWhisperModel: (modelId) => ipcRenderer.invoke('whisper:download-model', modelId),
-    
-    // Settings Management
-    getPresets: () => ipcRenderer.invoke('settings:getPresets'),
-    getAutoUpdate: () => ipcRenderer.invoke('settings:get-auto-update'),
-    setAutoUpdate: (isEnabled) => ipcRenderer.invoke('settings:set-auto-update', isEnabled),
+    // Shortcuts
+    getShortcutRows: () => ipcRenderer.invoke('shortcut:getRows'),
+    saveShortcut: (id, accelerator) => ipcRenderer.invoke('shortcut:saveOne', { id, accelerator }),
+    resetShortcut: (id) => ipcRenderer.invoke('shortcut:resetOne', id),
+    beginCapture: () => ipcRenderer.invoke('shortcut:beginCapture'),
+    endCapture: () => ipcRenderer.invoke('shortcut:endCapture'),
+
+    // General
     getContentProtectionStatus: () => ipcRenderer.invoke('get-content-protection-status'),
     toggleContentProtection: () => ipcRenderer.invoke('toggle-content-protection'),
-    getCurrentShortcuts: () => ipcRenderer.invoke('settings:getCurrentShortcuts'),
-    openShortcutSettingsWindow: () => ipcRenderer.invoke('shortcut:openShortcutSettingsWindow'),
-    
-    // Window Management
-    moveWindowStep: (direction) => ipcRenderer.invoke('move-window-step', direction),
-    cancelHideSettingsWindow: () => ipcRenderer.send('cancel-hide-settings-window'),
-    hideSettingsWindow: () => ipcRenderer.send('hide-settings-window'),
-    
-    // App Control
-    quitApplication: () => ipcRenderer.invoke('quit-application'),
-    
-    // Progress Tracking
+    setContentProtection: (enabled) => ipcRenderer.invoke('set-content-protection', enabled),
+
+    // Models
+    getModelSettings: () => ipcRenderer.invoke('settings:get-model-settings'),
+    saveApiKey: (provider, key) => ipcRenderer.invoke('model:validate-key', { provider, key }),
+    removeApiKey: (provider) => ipcRenderer.invoke('model:remove-api-key', provider),
+    setSelectedModel: (type, modelId) => ipcRenderer.invoke('model:set-selected-model', { type, modelId }),
+    getOllamaStatus: () => ipcRenderer.invoke('ollama:get-status'),
+    getOllamaSuggestions: () => ipcRenderer.invoke('ollama:get-model-suggestions'),
+    ensureOllamaReady: () => ipcRenderer.invoke('ollama:ensure-ready'),
+    shutdownOllama: () => ipcRenderer.invoke('ollama:shutdown', false),
     pullOllamaModel: (modelName) => ipcRenderer.invoke('ollama:pull-model', modelName),
-    
+    getWhisperInstalledModels: () => ipcRenderer.invoke('whisper:get-installed-models'),
+    downloadWhisperModel: (modelId) => ipcRenderer.invoke('whisper:download-model', modelId),
+
+    // Modes (prompt presets)
+    getPresets: () => ipcRenderer.invoke('settings:getPresets'),
+    createPreset: (title, prompt) => ipcRenderer.invoke('settings:createPreset', { title, prompt }),
+    updatePreset: (id, title, prompt) => ipcRenderer.invoke('settings:updatePreset', { id, title, prompt }),
+    deletePreset: (id) => ipcRenderer.invoke('settings:deletePreset', id),
+    getAutoHide: () => ipcRenderer.invoke('settings:get-auto-hide'),
+    setAutoHide: (enabled) => ipcRenderer.invoke('settings:set-auto-hide', enabled),
+    getAutoUpdate: () => ipcRenderer.invoke('settings:get-auto-update'),
+    setAutoUpdate: (enabled) => ipcRenderer.invoke('settings:set-auto-update', enabled),
+    getLoginItem: () => ipcRenderer.invoke('settings:get-login-item'),
+    setLoginItem: (enabled) => ipcRenderer.invoke('settings:set-login-item', enabled),
+
     // Listeners
-    onUserStateChanged: (callback) => ipcRenderer.on('user-state-changed', callback),
-    removeOnUserStateChanged: (callback) => ipcRenderer.removeListener('user-state-changed', callback),
-    onSettingsUpdated: (callback) => ipcRenderer.on('settings-updated', callback),
-    removeOnSettingsUpdated: (callback) => ipcRenderer.removeListener('settings-updated', callback),
-    onPresetsUpdated: (callback) => ipcRenderer.on('presets-updated', callback),
-    removeOnPresetsUpdated: (callback) => ipcRenderer.removeListener('presets-updated', callback),
+    onNavigate: (callback) => ipcRenderer.on('preferences:navigate', callback),
+    removeOnNavigate: (callback) => ipcRenderer.removeListener('preferences:navigate', callback),
     onShortcutsUpdated: (callback) => ipcRenderer.on('shortcuts-updated', callback),
     removeOnShortcutsUpdated: (callback) => ipcRenderer.removeListener('shortcuts-updated', callback),
-    // 통합 LocalAI 이벤트 사용
+    onSettingsUpdated: (callback) => ipcRenderer.on('settings-updated', callback),
+    removeOnSettingsUpdated: (callback) => ipcRenderer.removeListener('settings-updated', callback),
+    onContentProtectionChanged: (callback) => ipcRenderer.on('content-protection-changed', callback),
+    removeOnContentProtectionChanged: (callback) => ipcRenderer.removeListener('content-protection-changed', callback),
+    onModelStateUpdated: (callback) => ipcRenderer.on('model-state:updated', callback),
+    removeOnModelStateUpdated: (callback) => ipcRenderer.removeListener('model-state:updated', callback),
     onLocalAIInstallProgress: (callback) => ipcRenderer.on('localai:install-progress', callback),
     removeOnLocalAIInstallProgress: (callback) => ipcRenderer.removeListener('localai:install-progress', callback),
-    onLocalAIInstallationComplete: (callback) => ipcRenderer.on('localai:installation-complete', callback),
-    removeOnLocalAIInstallationComplete: (callback) => ipcRenderer.removeListener('localai:installation-complete', callback)
-  },
-
-  // src/ui/settings/ShortCutSettingsView.js
-  shortcutSettingsView: {
-    // Shortcut Management
-    saveShortcuts: (shortcuts) => ipcRenderer.invoke('shortcut:saveShortcuts', shortcuts),
-    getDefaultShortcuts: () => ipcRenderer.invoke('shortcut:getDefaultShortcuts'),
-    closeShortcutSettingsWindow: () => ipcRenderer.invoke('shortcut:closeShortcutSettingsWindow'),
-    
-    // Listeners
-    onLoadShortcuts: (callback) => ipcRenderer.on('shortcut:loadShortcuts', callback),
-    removeOnLoadShortcuts: (callback) => ipcRenderer.removeListener('shortcut:loadShortcuts', callback)
+    onPresetsUpdated: (callback) => ipcRenderer.on('presets-updated', callback),
+    removeOnPresetsUpdated: (callback) => ipcRenderer.removeListener('presets-updated', callback),
   },
 
   // src/ui/app/content.html inline scripts

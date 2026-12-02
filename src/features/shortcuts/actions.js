@@ -85,6 +85,28 @@ function migrateKeybinds(saved = {}, platform) {
     return { keybinds, changed };
 }
 
+/**
+ * Rows for the Keyboard Shortcuts page: core group in reference order, then
+ * the Epsilon group, each with the bound accelerator and whether it is still
+ * the platform default.
+ * @param {Record<string,string>} keybinds  id -> accelerator
+ * @returns {{group:string, id:string, label:string, accelerator:string, defaultAccelerator:string, isDefault:boolean}[]}
+ */
+function shortcutRows(keybinds = {}, platform) {
+    const defaults = defaultKeybinds(platform);
+    return ACTIONS.map(a => {
+        const accelerator = keybinds[a.id] === undefined ? defaults[a.id] : keybinds[a.id];
+        return {
+            group: a.group,
+            id: a.id,
+            label: a.label,
+            accelerator: accelerator || '',
+            defaultAccelerator: defaults[a.id],
+            isDefault: accelerator === defaults[a.id],
+        };
+    });
+}
+
 function labelFor(id) {
     const action = ACTIONS.find(a => a.id === id);
     return action ? action.label : id;
@@ -114,4 +136,4 @@ function filterActions(items, query) {
     });
 }
 
-module.exports = { ACTIONS, CORE_ORDER, defaultKeybinds, migrateKeybinds, labelFor, paletteItems, filterActions };
+module.exports = { ACTIONS, CORE_ORDER, defaultKeybinds, migrateKeybinds, shortcutRows, labelFor, paletteItems, filterActions };

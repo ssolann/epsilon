@@ -1,86 +1,13 @@
 import { html, css, LitElement } from '../../assets/lit-core-2.7.4.min.js';
+import { overlayTokens, overlayControls, overlayMarkdown } from '../../styles/tokens.js';
 
 export class SummaryView extends LitElement {
-    static styles = css`
-        :host {
-            display: block;
-            width: 100%;
-        }
-
-        /* Inherit font styles from parent */
-
-        /* highlight.js 스타일 추가 */
-        .insights-container pre {
-            background: rgba(0, 0, 0, 0.4) !important;
-            border-radius: 8px !important;
-            padding: 12px !important;
-            margin: 8px 0 !important;
-            overflow-x: auto !important;
-            border: 1px solid rgba(255, 255, 255, 0.1) !important;
-            white-space: pre !important;
-            word-wrap: normal !important;
-            word-break: normal !important;
-        }
-
-        .insights-container code {
-            font-family: 'Monaco', 'Menlo', 'Consolas', monospace !important;
-            font-size: 11px !important;
-            background: transparent !important;
-            white-space: pre !important;
-            word-wrap: normal !important;
-            word-break: normal !important;
-        }
-
-        .insights-container pre code {
-            white-space: pre !important;
-            word-wrap: normal !important;
-            word-break: normal !important;
-            display: block !important;
-        }
-
-        .insights-container p code {
-            background: rgba(255, 255, 255, 0.1) !important;
-            padding: 2px 4px !important;
-            border-radius: 3px !important;
-            color: #ffd700 !important;
-        }
-
-        .hljs-keyword {
-            color: #ff79c6 !important;
-        }
-        .hljs-string {
-            color: #f1fa8c !important;
-        }
-        .hljs-comment {
-            color: #6272a4 !important;
-        }
-        .hljs-number {
-            color: #bd93f9 !important;
-        }
-        .hljs-function {
-            color: #50fa7b !important;
-        }
-        .hljs-variable {
-            color: #8be9fd !important;
-        }
-        .hljs-built_in {
-            color: #ffb86c !important;
-        }
-        .hljs-title {
-            color: #50fa7b !important;
-        }
-        .hljs-attr {
-            color: #50fa7b !important;
-        }
-        .hljs-tag {
-            color: #ff79c6 !important;
-        }
+    static styles = [overlayTokens, overlayControls, overlayMarkdown, css`
+        :host { display: block; width: 100%; }
 
         .insights-container {
             overflow-y: auto;
-            padding: 12px 16px 16px 16px;
-            position: relative;
-            z-index: 1;
+            padding: 8px 16px 16px;
             min-height: 150px;
             max-height: 600px;
             flex: 1;
@@ -104,23 +31,19 @@ export class SummaryView extends LitElement {
         }
 
         insights-title {
-            color: rgba(255, 255, 255, 0.8);
-            font-size: 15px;
+            color: var(--text);
+            font-size: 14px;
             font-weight: 500;
-            font-family: 'Helvetica Neue', sans-serif;
-            margin: 12px 0 8px 0;
+            margin: 12px 0 6px;
             display: block;
         }
 
         .insights-container h4 {
-            color: #ffffff;
+            color: var(--text-2);
             font-size: 12px;
-            font-weight: 600;
-            margin: 12px 0 8px 0;
-            padding: 4px 8px;
-            border-radius: 4px;
-            background: transparent;
-            cursor: default;
+            font-weight: 500;
+            margin: 14px 0 6px;
+            padding: 0 8px;
         }
 
         .insights-container h4:hover {
@@ -132,29 +55,27 @@ export class SummaryView extends LitElement {
         }
 
         .outline-item {
-            color: #ffffff;
-            font-size: 11px;
-            line-height: 1.4;
-            margin: 4px 0;
+            color: var(--text);
+            font-size: 13px;
+            line-height: 1.45;
+            margin: 2px 0;
             padding: 6px 8px;
-            border-radius: 4px;
+            border-radius: var(--radius-tile);
             background: transparent;
             transition: background-color 0.15s ease;
             cursor: pointer;
             word-wrap: break-word;
         }
 
-        .outline-item:hover {
-            background: rgba(255, 255, 255, 0.1);
-        }
+        .outline-item:hover { background: var(--hover); }
 
         .request-item {
-            color: #ffffff;
-            font-size: 12px;
-            line-height: 1.2;
-            margin: 4px 0;
+            color: var(--text);
+            font-size: 13px;
+            line-height: 1.45;
+            margin: 2px 0;
             padding: 6px 8px;
-            border-radius: 4px;
+            border-radius: var(--radius-tile);
             background: transparent;
             cursor: default;
             word-wrap: break-word;
@@ -165,29 +86,22 @@ export class SummaryView extends LitElement {
             cursor: pointer;
             transition: all 0.15s ease;
         }
-        .request-item.clickable:hover {
-            background: rgba(255, 255, 255, 0.1);
-            transform: translateX(2px);
-        }
+        .request-item.clickable:hover { background: var(--hover); }
 
         /* 마크다운 렌더링된 콘텐츠 스타일 */
         .markdown-content {
-            color: #ffffff;
-            font-size: 11px;
-            line-height: 1.4;
-            margin: 4px 0;
+            color: var(--text);
+            font-size: 13px;
+            line-height: 1.45;
+            margin: 2px 0;
             padding: 6px 8px;
-            border-radius: 4px;
-            background: transparent;
+            border-radius: var(--radius-tile);
             cursor: pointer;
             word-wrap: break-word;
-            transition: all 0.15s ease;
+            transition: background-color var(--fast) var(--ease);
         }
 
-        .markdown-content:hover {
-            background: rgba(255, 255, 255, 0.1);
-            transform: translateX(2px);
-        }
+        .markdown-content:hover { background: var(--hover); }
 
         .markdown-content p {
             margin: 4px 0;
@@ -204,7 +118,7 @@ export class SummaryView extends LitElement {
         }
 
         .markdown-content a {
-            color: #8be9fd;
+            color: var(--accent);
             text-decoration: none;
         }
 
@@ -212,26 +126,17 @@ export class SummaryView extends LitElement {
             text-decoration: underline;
         }
 
-        .markdown-content strong {
-            font-weight: 600;
-            color: #f8f8f2;
-        }
-
-        .markdown-content em {
-            font-style: italic;
-            color: #f1fa8c;
-        }
+        .markdown-content strong { font-weight: 600; }
 
         .empty-state {
             display: flex;
             align-items: center;
             justify-content: center;
             height: 100px;
-            color: rgba(255, 255, 255, 0.6);
-            font-size: 12px;
-            font-style: italic;
+            color: var(--text-2);
+            font-size: 13px;
         }
-    `;
+    `];
 
     static properties = {
         structuredData: { type: Object },

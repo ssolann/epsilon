@@ -17,7 +17,7 @@ const store = new Store({
 
 // Configuration constants
 const NOTIFICATION_CONFIG = {
-    RELEVANT_WINDOW_TYPES: ['settings', 'main'],
+    RELEVANT_WINDOW_TYPES: ['settings', 'main', 'preferences'],
     DEBOUNCE_DELAY: 300, // prevent spam during bulk operations (ms)
     MAX_RETRY_ATTEMPTS: 3,
     RETRY_BASE_DELAY: 1000, // exponential backoff base (ms)
@@ -412,6 +412,17 @@ async function setAutoHideOnScreenShare(enabled) {
     return Boolean(enabled);
 }
 
+/** Whether Ask attaches a screen capture to each question. Default on, as before the toggle existed. */
+async function getUseScreenContext() {
+    const settings = await getSettings();
+    return settings.useScreenContext !== false;
+}
+
+async function setUseScreenContext(enabled) {
+    await saveSettings({ useScreenContext: Boolean(enabled) });
+    return Boolean(enabled);
+}
+
 async function getAutoUpdateSetting() {
     try {
         return settingsRepository.getAutoUpdate();
@@ -468,6 +479,8 @@ module.exports = {
     getAutoUpdateSetting,
     getAutoHideOnScreenShare,
     setAutoHideOnScreenShare,
+    getUseScreenContext,
+    setUseScreenContext,
     setAutoUpdateSetting,
     // Model settings facade
     getModelSettings,

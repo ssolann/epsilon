@@ -90,7 +90,7 @@ class SmoothMovementManager {
             if (!this._isWindowValid(win)) {
                 if (onComplete) onComplete(); return;
             }
-            const progress = Math.min(1, (Date.now() - startTime) / duration);
+            const progress = duration === 0 ? 1 : Math.min(1, (Date.now() - startTime) / duration);
             const eased = 1 - Math.pow(1 - progress, 3);
             win.setOpacity(startOpacity + (to - startOpacity) * eased);
     
@@ -118,7 +118,7 @@ class SmoothMovementManager {
 
         const startBounds = win.getBounds();
         const startTime = Date.now();
-        const duration = options.duration || this.animationDuration;
+        const duration = options.duration ?? this.animationDuration;
     
         const step = () => {
             if (!this._isWindowValid(win)) {
@@ -126,7 +126,7 @@ class SmoothMovementManager {
                 return;
             }
             
-            const progress = Math.min(1, (Date.now() - startTime) / duration);
+            const progress = duration === 0 ? 1 : Math.min(1, (Date.now() - startTime) / duration);
             const eased = 1 - Math.pow(1 - progress, 3);
     
             const newBounds = {

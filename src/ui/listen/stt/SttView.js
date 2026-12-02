@@ -1,82 +1,34 @@
 import { html, css, LitElement } from '../../assets/lit-core-2.7.4.min.js';
+import { overlayTokens, overlayControls } from '../../styles/tokens.js';
 
 export class SttView extends LitElement {
-    static styles = css`
-        :host {
-            display: block;
-            width: 100%;
-        }
-
-        /* Inherit font styles from parent */
-
+    static styles = [overlayTokens, overlayControls, css`
+        :host { display: block; width: 100%; }
         .transcription-container {
             overflow-y: auto;
-            padding: 12px 12px 16px 12px;
+            padding: 12px 16px 16px;
             display: flex;
             flex-direction: column;
-            gap: 8px;
+            gap: 6px;
             min-height: 150px;
             max-height: 600px;
-            position: relative;
-            z-index: 1;
             flex: 1;
         }
-
-        /* Visibility handled by parent component */
-
-        .transcription-container::-webkit-scrollbar {
-            width: 8px;
-        }
-        .transcription-container::-webkit-scrollbar-track {
-            background: rgba(0, 0, 0, 0.1);
-            border-radius: 4px;
-        }
-        .transcription-container::-webkit-scrollbar-thumb {
-            background: rgba(255, 255, 255, 0.3);
-            border-radius: 4px;
-        }
-        .transcription-container::-webkit-scrollbar-thumb:hover {
-            background: rgba(255, 255, 255, 0.5);
-        }
-
         .stt-message {
-            padding: 8px 12px;
-            border-radius: 12px;
+            padding: 6px 12px;
+            border-radius: 14px;
             max-width: 80%;
             word-wrap: break-word;
-            word-break: break-word;
-            line-height: 1.5;
+            line-height: 1.45;
             font-size: 13px;
-            margin-bottom: 4px;
-            box-sizing: border-box;
+            user-select: text;
+            cursor: text;
         }
-
-        .stt-message.them {
-            background: rgba(255, 255, 255, 0.1);
-            color: rgba(255, 255, 255, 0.9);
-            align-self: flex-start;
-            border-bottom-left-radius: 4px;
-            margin-right: auto;
-        }
-
-        .stt-message.me {
-            background: rgba(0, 122, 255, 0.8);
-            color: white;
-            align-self: flex-end;
-            border-bottom-right-radius: 4px;
-            margin-left: auto;
-        }
-
-        .empty-state {
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            height: 100px;
-            color: rgba(255, 255, 255, 0.6);
-            font-size: 12px;
-            font-style: italic;
-        }
-    `;
+        .stt-message.them { background: var(--control); color: var(--text); align-self: flex-start; border-bottom-left-radius: 4px; }
+        .stt-message.me { background: var(--accent); color: #fff; align-self: flex-end; border-bottom-right-radius: 4px; }
+        .empty-state { display: flex; align-items: center; justify-content: center; height: 100px; color: var(--text-2); font-size: 13px; }
+        :host-context(body.has-glass) .stt-message { background: transparent !important; }
+    `];
 
     static properties = {
         sttMessages: { type: Array },
@@ -211,7 +163,7 @@ export class SttView extends LitElement {
         return html`
             <div class="transcription-container">
                 ${this.sttMessages.length === 0
-                    ? html`<div class="empty-state">Waiting for speech...</div>`
+                    ? html`<div class="empty-state">Listening</div>`
                     : this.sttMessages.map(msg => html`
                         <div class="stt-message ${this.getSpeakerClass(msg.speaker)}">
                             ${msg.text}
