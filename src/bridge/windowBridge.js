@@ -11,9 +11,12 @@ module.exports = {
     ipcMain.handle('toggle-content-protection', () => windowManager.toggleContentProtection());
     ipcMain.handle('resize-header-window', (event, args) => windowManager.resizeHeaderWindow(args));
     ipcMain.handle('get-content-protection-status', () => windowManager.getContentProtectionStatus());
-    ipcMain.on('show-settings-window', () => windowManager.showSettingsWindow());
-    ipcMain.on('hide-settings-window', () => windowManager.hideSettingsWindow());
-    ipcMain.on('cancel-hide-settings-window', () => windowManager.cancelHideSettingsWindow());
+    ipcMain.handle('set-content-protection', (event, enabled) => windowManager.setContentProtection(enabled));
+    ipcMain.handle('open-activity-page', () => windowManager.openActivityPage());
+    ipcMain.handle('preferences:open', (event, page) => windowManager.openPreferences(page));
+    ipcMain.handle('preferences:close', () => windowManager.closePreferences());
+    ipcMain.handle('preferences:open-from-overlay', (event, page) => windowManager.openPreferencesFromOverlay(page));
+    ipcMain.handle('preferences:return-to-chat', () => windowManager.returnToChat());
 
     ipcMain.handle('open-login-page', () => windowManager.openLoginPage());
     ipcMain.handle('open-personalize-page', () => windowManager.openLoginPage());

@@ -3,7 +3,6 @@ const { createStreamingLLM } = require('../common/ai/factory');
 const modelRegistry = require('../common/ai/modelRegistry');
 // Lazy require helper to avoid circular dependency issues
 const getWindowManager = () => require('../../window/windowManager');
-const internalBridge = require('../../bridge/internalBridge');
 
 const getWindowPool = () => {
     try {
@@ -23,6 +22,9 @@ const util = require('util');
 const execFile = util.promisify(require('child_process').execFile);
 const { desktopCapturer } = require('electron');
 const modelStateService = require('../common/services/modelStateService');
+const { decideScreenAttachment, applyScreenContextToggle, canSubmit } = require('./screenContext');
+// Lazy: settingsService requires windowManager, which requires this module.
+const getSettingsService = () => require('../settings/settingsService');
 
 // Try to load sharp, but don't fail if it's not available
 let sharp;
@@ -133,53 +135,87 @@ class AskService {
         this.pendingScreenshot = null;
         // Session the current thread writes to; cleared by startNewChat.
         this.currentSessionId = null;
+        // Whether questions carry a capture of the screen. Persisted in the
+        // settings store; `loadPreferences` reads it once windows exist.
+        this.useScreenContext = true;
         this.state = {
             isVisible: false,
             isLoading: false,
             isStreaming: false,
             currentQuestion: '',
             currentResponse: '',
+            history: [],
+            error: '',
             showTextInput: true,
             hasPendingScreenshot: false,
+            useScreenContext: true,
         };
         console.log('[AskService] Service instance created.');
     }
 
+    /** The composer and conversation share the header window. */
     _broadcastState() {
-        const askWindow = getWindowPool()?.get('ask');
-        if (askWindow && !askWindow.isDestroyed()) {
-            askWindow.webContents.send('ask:stateUpdate', this.state);
+        this.state.useScreenContext = this.useScreenContext;
+        const pool = getWindowPool();
+        for (const name of ['header']) {
+            const win = pool?.get(name);
+            if (win && !win.isDestroyed()) {
+                win.webContents.send('ask:stateUpdate', this.state);
+            }
         }
     }
 
-    async toggleAskButton(inputScreenOnly = false) {
-        const askWindow = getWindowPool()?.get('ask');
+    getState() {
+        return { ...this.state, useScreenContext: this.useScreenContext };
+    }
 
-        let shouldSendScreenOnly = false;
-        if (inputScreenOnly && this.state.showTextInput && askWindow && askWindow.isVisible()) {
-            shouldSendScreenOnly = true;
-            await this.sendMessage('', []);
-            return;
+    /** Read the persisted Use screen choice. Safe to call more than once. */
+    async loadPreferences() {
+        try {
+            this.useScreenContext = await getSettingsService().getUseScreenContext();
+        } catch (error) {
+            console.warn('[AskService] Could not read the Use screen setting; keeping it on:', error.message);
+            this.useScreenContext = true;
         }
+        this._broadcastState();
+        return this.useScreenContext;
+    }
 
-        const hasContent = this.state.isLoading || this.state.isStreaming || (this.state.currentResponse && this.state.currentResponse.length > 0);
+    getUseScreenContext() {
+        return this.useScreenContext;
+    }
 
-        if (askWindow && askWindow.isVisible() && hasContent) {
-            this.state.showTextInput = !this.state.showTextInput;
-            this._broadcastState();
-        } else {
-            if (askWindow && askWindow.isVisible()) {
-                internalBridge.emit('window:requestVisibility', { name: 'ask', visible: false });
-                this.state.isVisible = false;
-            } else {
-                console.log('[AskService] Showing hidden Ask window');
-                internalBridge.emit('window:requestVisibility', { name: 'ask', visible: true });
-                this.state.isVisible = true;
-            }
-            if (this.state.isVisible) {
-                this.state.showTextInput = true;
-                this._broadcastState();
-            }
+    /**
+     * Turn screen context on or off for the questions that follow. Turning it
+     * off also drops a pending manual capture so nothing stale can go out.
+     * The draft and the current thread are untouched.
+     */
+    async setUseScreenContext(enabled) {
+        const next = applyScreenContextToggle(enabled, this.pendingScreenshot);
+        this.useScreenContext = next.useScreenContext;
+        this.pendingScreenshot = next.pendingScreenshot;
+        this.state = { ...this.state, hasPendingScreenshot: next.hasPendingScreenshot };
+        this._broadcastState();
+        try {
+            await getSettingsService().setUseScreenContext(this.useScreenContext);
+        } catch (error) {
+            console.warn('[AskService] Could not persist the Use screen setting:', error.message);
+        }
+        console.log(`[AskService] Use screen: ${this.useScreenContext ? 'on' : 'off'}`);
+        return this.useScreenContext;
+    }
+
+    /**
+     * The "Ask about your screen" shortcut. Text comes from the composer in
+     * the header, so the header decides: send its draft, or a screen-only
+     * question when the draft is empty and Use screen is on.
+     */
+    requestSubmitFromComposer() {
+        const header = getWindowPool()?.get('header');
+        if (header && !header.isDestroyed()) {
+            if (!header.isVisible()) header.show();
+            header.focus();
+            header.webContents.send('header:submit');
         }
     }
 
@@ -195,20 +231,26 @@ class AskService {
         }
         this.pendingScreenshot = { base64: result.base64, timestamp: Date.now() };
         console.log('[AskService] Manual screenshot captured; it will go with the next question');
+        // A deliberate capture is the user saying "use the screen"; the badge
+        // and the toggle must agree, so the toggle follows.
+        if (!this.useScreenContext) await this.setUseScreenContext(true);
 
-        const askWindow = getWindowPool()?.get('ask');
-        if (!(askWindow && !askWindow.isDestroyed() && askWindow.isVisible())) {
-            internalBridge.emit('window:requestVisibility', { name: 'ask', visible: true });
-        }
-        this.state = { ...this.state, isVisible: true, showTextInput: true, hasPendingScreenshot: true };
+        this.state = { ...this.state, hasPendingScreenshot: true };
         this._broadcastState();
+        const header = getWindowPool()?.get('header');
+        if (header && !header.isDestroyed()) {
+            if (!header.isVisible()) header.show();
+            header.focus();
+            header.webContents.send('header:focusComposer');
+        }
         return { success: true };
     }
 
     /**
      * Start a fresh thread: stop any stream, drop the pending screenshot, end
-     * the current ask session so the next question opens a new one, and show
-     * the window with an empty input. A running listen session is left alone.
+     * the current ask session so the next question opens a new one, hide the
+     * answer panel and hand focus to the composer with an empty draft. A
+     * running listen session is left alone.
      */
     async startNewChat() {
         if (this.abortController) {
@@ -231,41 +273,54 @@ class AskService {
         }
 
         this.state = {
-            isVisible      : true,
+            isVisible      : false,
             isLoading      : false,
             isStreaming    : false,
             currentQuestion: '',
             currentResponse: '',
+            history: [],
+            error: '',
             showTextInput  : true,
             hasPendingScreenshot: false,
+            useScreenContext: this.useScreenContext,
         };
         this._broadcastState();
-        internalBridge.emit('window:requestVisibility', { name: 'ask', visible: true });
+        const header = getWindowPool()?.get('header');
+        if (header && !header.isDestroyed()) {
+            if (!header.isVisible()) header.show();
+            header.focus();
+            header.webContents.send('header:newChat');
+        }
         return { success: true };
     }
 
     async closeAskWindow () {
-            if (this.abortController) {
-                this.abortController.abort('Window closed by user');
-                this.abortController = null;
-            }
-            this.pendingScreenshot = null;
-    
-            this.state = {
-                isVisible      : false,
-                isLoading      : false,
-                isStreaming    : false,
-                currentQuestion: '',
-                currentResponse: '',
-                showTextInput  : true,
-                hasPendingScreenshot: false,
-            };
-            this._broadcastState();
-    
-            internalBridge.emit('window:requestVisibility', { name: 'ask', visible: false });
-    
-            return { success: true };
+        // Back collapses the conversation without deleting it or interrupting a reply.
+        this.state = { ...this.state, isVisible: false };
+        this._broadcastState();
+        return { success: true };
+    }
+
+    expandConversation() {
+        this.state = { ...this.state, isVisible: true };
+        this._broadcastState();
+        return { success: true };
+    }
+
+    /**
+     * Stop the answer in progress. What streamed so far stays on screen and
+     * in the session; the composer is free again at once.
+     */
+    stopResponse() {
+        if (!this.state.isLoading && !this.state.isStreaming) return { success: false, error: 'idle' };
+        if (this.abortController) {
+            this.abortController.abort('Stopped by user');
+            this.abortController = null;
         }
+        this.state = { ...this.state, isLoading: false, isStreaming: false };
+        this._broadcastState();
+        return { success: true };
+    }
     
 
     /**
@@ -287,9 +342,20 @@ class AskService {
      * @returns {Promise<{success: boolean, response?: string, error?: string}>}
      */
     async sendMessage(userPrompt, conversationHistoryRaw=[]) {
-        internalBridge.emit('window:requestVisibility', { name: 'ask', visible: true });
+        if (this.state.isLoading || this.state.isStreaming) return { success: false, error: 'busy' };
+        if (!canSubmit({ text: userPrompt, useScreenContext: this.useScreenContext })) {
+            console.log('[AskService] Nothing to send: empty question and Use screen is off.');
+            return { success: false, error: 'empty' };
+        }
+        const history = [...(this.state.history || [])];
+        if (this.state.currentQuestion || this.state.currentResponse || this.state.error) {
+            history.push({ question: this.state.currentQuestion, response: this.state.currentResponse, error: this.state.error });
+        }
         this.state = {
             ...this.state,
+            isVisible: true,
+            history,
+            error: '',
             isLoading: true,
             isStreaming: false,
             currentQuestion: userPrompt,
@@ -312,25 +378,37 @@ class AskService {
             console.log(`[AskService] 🤖 Processing message (${userPrompt.trim().length} chars)`);
 
             sessionId = await sessionRepository.getOrCreateActive('ask');
+            if (signal.aborted) return { success: false, error: 'superseded' };
             this.currentSessionId = sessionId;
             await askRepository.addAiMessage({ sessionId, role: 'user', content: userPrompt.trim() });
             console.log(`[AskService] DB: Saved user prompt to session ${sessionId}`);
             
             const modelInfo = await modelStateService.getCurrentModelInfo('llm');
+            if (signal.aborted) return { success: false, error: 'superseded' };
             if (!modelInfo || !modelInfo.apiKey) {
                 throw new Error('AI model or API key not configured.');
             }
             console.log(`[AskService] Using model: ${modelInfo.model} for provider: ${modelInfo.provider}`);
 
+            // The one place a capture can join a question. Every entry point
+            // (Ask window, header composer, screen-only shortcut) lands here.
             let screenshotBase64 = null;
-            if (this.pendingScreenshot) {
+            const attachment = decideScreenAttachment({
+                useScreenContext: this.useScreenContext,
+                pendingScreenshot: this.pendingScreenshot,
+            });
+            if (attachment.source === 'pending') {
                 screenshotBase64 = this.pendingScreenshot.base64;
-                this.pendingScreenshot = null;
                 console.log('[AskService] Using the manually captured screenshot');
-            } else {
+            } else if (attachment.source === 'capture') {
                 const screenshotResult = await captureScreenshot({ quality: 'medium' });
                 screenshotBase64 = screenshotResult.success ? screenshotResult.base64 : null;
+                if (!screenshotResult.success) console.warn('[AskService] Screen capture failed; sending text only:', screenshotResult.error);
+            } else {
+                console.log('[AskService] Use screen is off; sending text only');
             }
+            if (signal.aborted) return { success: false, error: 'superseded' };
+            this.pendingScreenshot = attachment.pendingScreenshot;
 
             const conversationHistory = this._formatConversationForPrompt(conversationHistoryRaw);
 
@@ -338,6 +416,10 @@ class AskService {
 
             const messages = [
                 { role: 'system', content: systemPrompt },
+                ...history.filter(turn => turn.response && !turn.error).slice(-15).flatMap(turn => [
+                    { role: 'user', content: turn.question || 'What is on my screen?' },
+                    { role: 'assistant', content: turn.response },
+                ]),
                 {
                     role: 'user',
                     content: [
@@ -347,7 +429,7 @@ class AskService {
             ];
 
             if (screenshotBase64) {
-                messages[1].content.push({
+                messages[messages.length - 1].content.push({
                     type: 'image_url',
                     image_url: { url: `data:image/jpeg;base64,${screenshotBase64}` },
                 });
@@ -369,7 +451,7 @@ class AskService {
                         try { response.body?.getReader?.().cancel?.(signal.reason); } catch { /* ignore */ }
                         return { success: false, error: 'superseded' };
                     }
-                    const askWin = getWindowPool()?.get('ask');
+                    const askWin = getWindowPool()?.get('header');
 
                     if (!askWin || askWin.isDestroyed()) {
                         console.error("[AskService] Ask window is not available to send stream to.");
@@ -393,7 +475,7 @@ class AskService {
                     
                         // 텍스트만으로 메시지 재구성
                         const textOnlyMessages = [
-                            { role: 'system', content: systemPrompt },
+                            ...messages.slice(0, -1),
                             {
                                 role: 'user',
                                 content: `User Request: ${userPrompt.trim()}`
@@ -409,7 +491,7 @@ class AskService {
                             return { success: false, error: 'superseded' };
 
                         }
-                        const askWin = getWindowPool()?.get('ask');
+                        const askWin = getWindowPool()?.get('header');
 
                         if (!askWin || askWin.isDestroyed()) {
                             console.error("[AskService] Ask window is not available for fallback response.");
@@ -442,16 +524,18 @@ class AskService {
             }
 
         } catch (error) {
+            if (signal.aborted) return { success: false, error: 'superseded' };
             console.error('[AskService] Error during message processing:', error);
             this.state = {
                 ...this.state,
                 isLoading: false,
                 isStreaming: false,
                 showTextInput: true,
+                error: error.message || 'Could not complete the response. Please try again.',
             };
             this._broadcastState();
 
-            const askWin = getWindowPool()?.get('ask');
+            const askWin = getWindowPool()?.get('header');
             if (askWin && !askWin.isDestroyed()) {
                 const streamError = error.message || 'Unknown error occurred';
                 askWin.webContents.send('ask-response-stream-error', { error: streamError });
@@ -473,6 +557,7 @@ class AskService {
     async _processStream(reader, askWin, sessionId, signal, gateway = null) {
         const decoder = new TextDecoder();
         let fullResponse = '';
+        let pendingLine = '';
         const rehydrate = gateway?.rehydrator ? (t) => gateway.rehydrator.push(t) : (t) => t;
 
         try {
@@ -487,15 +572,15 @@ class AskService {
             while (true) {
                 if (signal.aborted) break;
                 const { done, value } = await reader.read();
-                if (done) break;
-
-                const chunk = decoder.decode(value);
-                const lines = chunk.split('\n').filter(line => line.trim() !== '');
+                if (signal.aborted) break;
+                pendingLine += done ? decoder.decode() : decoder.decode(value, { stream: true });
+                const lines = pendingLine.split('\n');
+                pendingLine = done ? '' : lines.pop();
 
                 for (const line of lines) {
                     if (line.startsWith('data: ')) {
                         const data = line.substring(6);
-                        if (data === '[DONE]') {
+                        if (data.trim() === '[DONE]') {
                             return; 
                         }
                         try {
@@ -510,12 +595,14 @@ class AskService {
                         }
                     }
                 }
+                if (done) break;
             }
         } catch (streamError) {
             if (signal.aborted) {
                 console.log(`[AskService] Stream reading was intentionally cancelled. Reason: ${signal.reason}`);
             } else {
                 console.error('[AskService] Error while processing stream:', streamError);
+                this.state.error = streamError.message || 'The response was interrupted. Please try again.';
                 if (askWin && !askWin.isDestroyed()) {
                     askWin.webContents.send('ask-response-stream-error', { error: streamError.message });
                 }

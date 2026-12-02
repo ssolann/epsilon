@@ -1,4 +1,5 @@
 import { html, css, LitElement } from '../assets/lit-core-2.7.4.min.js';
+import { overlayTokens } from '../styles/tokens.js';
 
 export class ApiKeyHeader extends LitElement {
     //////// after_modelStateService ////////
@@ -25,27 +26,19 @@ export class ApiKeyHeader extends LitElement {
     };
     //////// after_modelStateService ////////
 
-    static styles = css`
-        :host {
-            display: block;
-            font-family:
-                'Inter',
-                -apple-system,
-                BlinkMacSystemFont,
-                'Segoe UI',
-                Roboto,
-                sans-serif;
-        }
+    static styles = [overlayTokens, css`
+        :host { display: block; }
         * {
             box-sizing: border-box;
         }
         .container {
             width: 100%;
             height: 100%;
-            padding: 24px 16px;
-            background: rgba(0, 0, 0, 0.64);
-            box-shadow: 0px 0px 0px 1.5px rgba(255, 255, 255, 0.64) inset;
-            border-radius: 16px;
+            padding: 24px 20px;
+            background: var(--band-bottom);
+            backdrop-filter: blur(24px) saturate(1.2);
+            box-shadow: 0 1px 0 rgba(255, 255, 255, 0.06) inset, 0 8px 24px rgba(0, 0, 0, 0.28);
+            border-radius: var(--radius-shell);
             flex-direction: column;
             justify-content: flex-start;
             align-items: flex-start;
@@ -92,9 +85,9 @@ export class ApiKeyHeader extends LitElement {
             left: 0px;
             top: -7px;
             position: absolute;
-            background: rgba(132.6, 132.6, 132.6, 0.8);
-            border-radius: 16px;
-            border: 0.5px solid rgba(255, 255, 255, 0.5);
+            background: var(--control);
+            border-radius: 14px;
+            border: none;
             justify-content: center;
             align-items: center;
             gap: 4px;
@@ -102,9 +95,7 @@ export class ApiKeyHeader extends LitElement {
             cursor: pointer;
             transition: background-color 0.2s ease;
         }
-        .back-button:hover {
-            background: rgba(150, 150, 150, 0.9);
-        }
+        .back-button:hover { background: var(--control-hover); }
         .arrow-icon-left {
             border: solid #dcdcdc;
             border-width: 0 1.2px 1.2px 0;
@@ -118,11 +109,7 @@ export class ApiKeyHeader extends LitElement {
             font-weight: 500;
             padding-right: 4px;
         }
-        .title {
-            color: white;
-            font-size: 14px;
-            font-weight: 700;
-        }
+        .title { color: var(--text); font-size: 15px; font-weight: 600; }
         .section {
             width: 100%;
             display: flex;
@@ -135,25 +122,25 @@ export class ApiKeyHeader extends LitElement {
             justify-content: space-between;
             align-items: center;
         }
-        .label {
-            color: white;
-            font-size: 12px;
-            font-weight: 600;
-        }
+        .label { color: var(--text-2); font-size: 12px; font-weight: 500; }
         .provider-selector {
             display: flex;
             width: 240px;
             overflow: hidden;
-            border-radius: 12px;
-            border: 0.5px solid rgba(255, 255, 255, 0.5);
+            border-radius: 14px;
+            border: none;
+            background: var(--control);
+            padding: 2px;
+            gap: 2px;
         }
         .provider-button {
             -webkit-app-region: no-drag;
             padding: 4px 8px;
-            background: rgba(20.4, 20.4, 20.4, 0.32);
-            color: #dcdcdc;
-            font-size: 11px;
-            font-weight: 450;
+            background: transparent;
+            color: var(--text-2);
+            font-size: 12px;
+            font-weight: 500;
+            border-radius: 12px;
             letter-spacing: 0.11px;
             border: none;
             cursor: pointer;
@@ -161,21 +148,21 @@ export class ApiKeyHeader extends LitElement {
             flex: 1;
         }
         .provider-button:hover {
-            background: rgba(80, 80, 80, 0.48);
+            background: var(--hover);
         }
         .provider-button[data-status='active'] {
-            background: rgba(142.8, 142.8, 142.8, 0.48);
-            color: white;
+            background: var(--text);
+            color: #111;
         }
         .api-input {
             -webkit-app-region: no-drag;
             width: 240px;
             padding: 10px 8px;
-            background: rgba(61.2, 61.2, 61.2, 0.8);
-            border-radius: 6px;
-            border: 1px solid rgba(255, 255, 255, 0.24);
-            color: white;
-            font-size: 11px;
+            background: var(--control);
+            border-radius: var(--radius-tile);
+            border: none;
+            color: var(--text);
+            font-size: 12px;
             text-overflow: ellipsis;
             font-family: inherit;
             line-height: inherit;
@@ -225,23 +212,20 @@ export class ApiKeyHeader extends LitElement {
             -webkit-app-region: no-drag;
             width: 240px;
             padding: 8px;
-            background: rgba(132.6, 132.6, 132.6, 0.8);
-            box-shadow: 0px 2px 2px rgba(0, 0, 0, 0.16);
-            border-radius: 16px;
-            border: 1px solid rgba(255, 255, 255, 0.5);
-            color: white;
+            background: var(--text);
+            border-radius: 14px;
+            border: none;
+            color: #111;
             font-size: 12px;
             font-weight: 500;
             cursor: pointer;
             transition: background-color 0.2s ease;
         }
-        .confirm-button:hover {
-            background: rgba(150, 150, 150, 0.9);
-        }
+        .confirm-button:hover { background: #fff; }
         .confirm-button:disabled {
-            background: rgba(255, 255, 255, 0.12);
-            color: #bebebe;
-            border: 0.5px solid rgba(255, 255, 255, 0.24);
+            background: var(--control);
+            color: var(--text-3);
+            border: none;
             box-shadow: none;
             cursor: not-allowed;
         }
@@ -321,7 +305,7 @@ export class ApiKeyHeader extends LitElement {
             word-wrap: break-word;
             width: 240px;
         }
-    `;
+    `];
 
 
     constructor() {

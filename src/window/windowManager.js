@@ -37,8 +37,6 @@ let lastVisibleWindows = new Set(['header']);
 let currentHeaderState = 'apikey';
 const windowPool = new Map();
 
-let settingsHideTimer = null;
-
 
 let layoutManager = null;
 let movementManager = null;
@@ -49,12 +47,8 @@ function updateChildWindowLayouts(animated = true) {
 
     const visibleWindows = {};
     const listenWin = windowPool.get('listen');
-    const askWin = windowPool.get('ask');
     if (listenWin && !listenWin.isDestroyed() && listenWin.isVisible()) {
         visibleWindows.listen = true;
-    }
-    if (askWin && !askWin.isDestroyed() && askWin.isVisible()) {
-        visibleWindows.ask = true;
     }
 
     if (Object.keys(visibleWindows).length === 0) return;
@@ -63,24 +57,64 @@ function updateChildWindowLayouts(animated = true) {
     movementManager.animateLayout(newLayout, animated);
 }
 
-const showSettingsWindow = () => {
-    internalBridge.emit('window:requestVisibility', { name: 'settings', visible: true });
+let isQuitting = false;
+app.on('before-quit', () => { isQuitting = true; });
+
+/** Show the Preferences window and, when given, navigate it to a page id. */
+const openPreferences = (page) => {
+    const win = windowPool.get('preferences');
+    if (!win || win.isDestroyed()) {
+        console.warn('[WindowManager] openPreferences: window does not exist yet.');
+        return { success: false, error: 'Preferences window is not available' };
+    }
+    if (page) win.webContents.send('preferences:navigate', page);
+    internalBridge.emit('window:requestVisibility', { name: 'preferences', visible: true });
+    return { success: true };
 };
 
-const hideSettingsWindow = () => {
-    internalBridge.emit('window:requestVisibility', { name: 'settings', visible: false });
+const closePreferences = () => {
+    internalBridge.emit('window:requestVisibility', { name: 'preferences', visible: false });
+    return { success: true };
 };
 
-const cancelHideSettingsWindow = () => {
-    internalBridge.emit('window:requestVisibility', { name: 'settings', visible: true });
+// Set when the overlay was put away to make room for Preferences, so closing
+// Preferences by any route (Back to chat, the red light, Cmd+W) brings it back.
+let overlayHiddenForPreferences = false;
+
+/** The composer's logo: put the chat away and open Preferences in its place. */
+const openPreferencesFromOverlay = async (page) => {
+    const header = windowPool.get('header');
+    if (header && !header.isDestroyed() && header.isVisible()) {
+        overlayHiddenForPreferences = true;
+        await shortcutsService.setAllWindowsVisibility(false);
+    }
+    return openPreferences(page);
+};
+
+/** Preferences' "Back to chat": close Preferences and bring the overlay back. */
+const returnToChat = async () => {
+    closePreferences();
+    return { success: true };
+};
+
+const restoreOverlayAfterPreferences = async () => {
+    if (!overlayHiddenForPreferences) return;
+    overlayHiddenForPreferences = false;
+    await shortcutsService.setAllWindowsVisibility(true);
+};
+
+const togglePreferences = () => {
+    const win = windowPool.get('preferences');
+    const visible = win && !win.isDestroyed() && win.isVisible() && win.isFocused();
+    return visible ? closePreferences() : openPreferences();
 };
 
 const moveWindowStep = (direction) => {
     internalBridge.emit('window:moveStep', { direction });
 };
 
-const resizeHeaderWindow = ({ width, height }) => {
-    internalBridge.emit('window:resizeHeaderWindow', { width, height });
+const resizeHeaderWindow = ({ width, height, duration }) => {
+    internalBridge.emit('window:resizeHeaderWindow', { width, height, duration });
 };
 
 const handleHeaderAnimationFinished = (state) => {
@@ -142,12 +176,8 @@ function setupWindowController(windowPool, layoutManager, movementManager) {
             const futureHeaderBounds = { ...header.getBounds(), ...newHeaderPosition };
             const visibleWindows = {};
             const listenWin = windowPool.get('listen');
-            const askWin = windowPool.get('ask');
             if (listenWin && !listenWin.isDestroyed() && listenWin.isVisible()) {
                 visibleWindows.listen = true;
-            }
-            if (askWin && !askWin.isDestroyed() && askWin.isVisible()) {
-                visibleWindows.ask = true;
             }
 
             const newChildLayout = layoutManager.calculateFeatureWindowLayout(visibleWindows, futureHeaderBounds);
@@ -157,18 +187,18 @@ function setupWindowController(windowPool, layoutManager, movementManager) {
         }
     });
 
-    internalBridge.on('window:resizeHeaderWindow', ({ width, height }) => {
+    internalBridge.on('window:resizeHeaderWindow', ({ width, height, duration }) => {
         const header = windowPool.get('header');
-        if (!header || movementManager.isAnimating) return;
+        if (!header || header.isDestroyed()) return;
 
         const newHeaderBounds = layoutManager.calculateHeaderResize(header, { width, height });
         
-        const wasResizable = header.isResizable();
-        if (!wasResizable) header.setResizable(true);
+        header.setResizable(true);
 
         movementManager.animateWindowBounds(header, newHeaderBounds, {
+            duration: Number.isFinite(duration) ? Math.max(0, Math.min(duration, 500)) : 300,
             onComplete: () => {
-                if (!wasResizable) header.setResizable(false);
+                header.setResizable(false);
                 updateChildWindowLayouts(true);
             }
         });
@@ -257,7 +287,7 @@ function changeAllWindowsVisibility(windowPool, targetVisibility) {
  * @param {Map<string, BrowserWindow>} windowPool
  * @param {WindowLayoutManager} layoutManager 
  * @param {SmoothMovementManager} movementManager
- * @param {'listen' | 'ask' | 'settings' | 'shortcut-settings'} name 
+ * @param {'listen' | 'ask' | 'palette' | 'preferences'} name 
  * @param {boolean} shouldBeVisible 
  */
 async function handleWindowVisibilityRequest(windowPool, layoutManager, movementManager, name, shouldBeVisible) {
@@ -269,12 +299,9 @@ async function handleWindowVisibilityRequest(windowPool, layoutManager, movement
         return;
     }
 
-    if (name !== 'settings') {
-        const isCurrentlyVisible = win.isVisible();
-        if (isCurrentlyVisible === shouldBeVisible) {
-            console.log(`[WindowManager] Window '${name}' is already in the desired state.`);
-            return;
-        }
+    if (win.isVisible() === shouldBeVisible) {
+        console.log(`[WindowManager] Window '${name}' is already in the desired state.`);
+        return;
     }
 
     const disableClicks = (selectedWindow) => {
@@ -290,42 +317,6 @@ async function handleWindowVisibilityRequest(windowPool, layoutManager, movement
             if (!win.isDestroyed()) win.setIgnoreMouseEvents(false);
         }
     };
-
-    if (name === 'settings') {
-        if (shouldBeVisible) {
-            // Cancel any pending hide operations
-            if (settingsHideTimer) {
-                clearTimeout(settingsHideTimer);
-                settingsHideTimer = null;
-            }
-            const position = layoutManager.calculateSettingsWindowPosition();
-            if (position) {
-                win.setBounds(position);
-                win.__lockedByButton = true;
-                win.show();
-                win.moveTop();
-                win.setAlwaysOnTop(true);
-            } else {
-                console.warn('[WindowManager] Could not calculate settings window position.');
-            }
-        } else {
-            // Hide after a delay
-            if (settingsHideTimer) {
-                clearTimeout(settingsHideTimer);
-            }
-            settingsHideTimer = setTimeout(() => {
-                if (win && !win.isDestroyed()) {
-                    win.setAlwaysOnTop(false);
-                    win.hide();
-                }
-                settingsHideTimer = null;
-            }, 200);
-
-            win.__lockedByButton = false;
-        }
-        return;
-    }
-
 
     if (name === 'palette') {
         if (shouldBeVisible) {
@@ -343,28 +334,15 @@ async function handleWindowVisibilityRequest(windowPool, layoutManager, movement
         return;
     }
 
-    if (name === 'shortcut-settings') {
+    if (name === 'preferences') {
         if (shouldBeVisible) {
-            // layoutManager.positionShortcutSettingsWindow();
-            const newBounds = layoutManager.calculateShortcutSettingsWindowPosition();
-            if (newBounds) win.setBounds(newBounds);
-            
-            if (process.platform === 'darwin') {
-                win.setAlwaysOnTop(true, 'screen-saver');
-            } else {
-                win.setAlwaysOnTop(true);
-            }
-            // globalShortcut.unregisterAll();
-            disableClicks(win);
+            if (!win.isVisible()) win.center();
             win.show();
+            win.focus();
         } else {
-            if (process.platform === 'darwin') {
-                win.setAlwaysOnTop(false, 'screen-saver');
-            } else {
-                win.setAlwaysOnTop(false);
-            }
-            restoreClicks();
+            if (shortcutsService.capturing) shortcutsService.endCapture();
             win.hide();
+            restoreOverlayAfterPreferences();
         }
         return;
     }
@@ -424,14 +402,21 @@ async function handleWindowVisibilityRequest(windowPool, layoutManager, movement
 }
 
 
+/**
+ * Apply capture protection to every window and tell every renderer, so the
+ * header's eye toggle and the Preferences switch never disagree. Windows
+ * created later read `isContentProtectionOn` when they are built.
+ */
 const setContentProtection = (status) => {
-    isContentProtectionOn = status;
+    isContentProtectionOn = Boolean(status);
     console.log(`[Protection] Content protection toggled to: ${isContentProtectionOn}`);
     windowPool.forEach(win => {
         if (win && !win.isDestroyed()) {
             win.setContentProtection(isContentProtectionOn);
+            try { win.webContents.send('content-protection-changed', isContentProtectionOn); } catch (e) { /* closing */ }
         }
     });
+    return isContentProtectionOn;
 };
 
 const getContentProtectionStatus = () => isContentProtectionOn;
@@ -448,6 +433,15 @@ const openLoginPage = () => {
     const personalizeUrl = `${webUrl}/personalize?desktop=true`;
     shell.openExternal(personalizeUrl);
     console.log('Opening personalization page:', personalizeUrl);
+};
+
+/** The History action: the local activity view in the bundled web app. */
+const openActivityPage = () => {
+    const webUrl = process.env.EPSILON_WEB_URL || 'http://localhost:3000';
+    const activityUrl = `${webUrl}/activity?desktop=true`;
+    shell.openExternal(activityUrl);
+    console.log('Opening activity page:', activityUrl);
+    return { success: true };
 };
 
 
@@ -508,73 +502,6 @@ function createFeatureWindows(header, namesToCreate) {
                 break;
             }
 
-            // ask
-            case 'ask': {
-                const ask = new BrowserWindow({ ...commonChildOptions, width:600 });
-                ask.setContentProtection(isContentProtectionOn);
-                ask.setVisibleOnAllWorkspaces(true,{visibleOnFullScreen:true});
-                if (process.platform === 'darwin') {
-                    ask.setWindowButtonVisibility(false);
-                }
-                const askLoadOptions = { query: { view: 'ask' } };
-                if (!shouldUseLiquidGlass) {
-                    ask.loadFile(path.join(__dirname, '../ui/app/content.html'), askLoadOptions);
-                }
-                else {
-                    askLoadOptions.query.glass = 'true';
-                    ask.loadFile(path.join(__dirname, '../ui/app/content.html'), askLoadOptions);
-                    ask.webContents.once('did-finish-load', () => {
-                        const viewId = liquidGlass.addView(ask.getNativeWindowHandle());
-                        if (viewId !== -1) {
-                            liquidGlass.unstable_setVariant(viewId, liquidGlass.GlassMaterialVariant.bubbles);
-                            // liquidGlass.unstable_setScrim(viewId, 1);
-                            // liquidGlass.unstable_setSubdued(viewId, 1);
-                        }
-                    });
-                }
-                
-                // Open DevTools in development
-                if (DEVTOOLS_ENABLED) {
-                    ask.webContents.openDevTools({ mode: 'detach' });
-                }
-                windowPool.set('ask', ask);
-                break;
-            }
-
-            // settings
-            case 'settings': {
-                const settings = new BrowserWindow({ ...commonChildOptions, width:240, maxHeight:400, parent:undefined });
-                settings.setContentProtection(isContentProtectionOn);
-                settings.setVisibleOnAllWorkspaces(true,{visibleOnFullScreen:true});
-                if (process.platform === 'darwin') {
-                    settings.setWindowButtonVisibility(false);
-                }
-                const settingsLoadOptions = { query: { view: 'settings' } };
-                if (!shouldUseLiquidGlass) {
-                    settings.loadFile(path.join(__dirname,'../ui/app/content.html'), settingsLoadOptions)
-                        .catch(console.error);
-                }
-                else {
-                    settingsLoadOptions.query.glass = 'true';
-                    settings.loadFile(path.join(__dirname,'../ui/app/content.html'), settingsLoadOptions)
-                        .catch(console.error);
-                    settings.webContents.once('did-finish-load', () => {
-                        const viewId = liquidGlass.addView(settings.getNativeWindowHandle());
-                        if (viewId !== -1) {
-                            liquidGlass.unstable_setVariant(viewId, liquidGlass.GlassMaterialVariant.bubbles);
-                            // liquidGlass.unstable_setScrim(viewId, 1);
-                            // liquidGlass.unstable_setSubdued(viewId, 1);
-                        }
-                    });
-                }
-                windowPool.set('settings', settings);  
-
-                if (DEVTOOLS_ENABLED) {
-                    settings.webContents.openDevTools({ mode: 'detach' });
-                }
-                break;
-            }
-
             case 'palette': {
                 const palette = new BrowserWindow({ ...commonChildOptions, width: 320, height: 380, parent: undefined, alwaysOnTop: true });
                 palette.setContentProtection(isContentProtectionOn);
@@ -599,40 +526,42 @@ function createFeatureWindows(header, namesToCreate) {
                 break;
             }
 
-            case 'shortcut-settings': {
-                const shortcutEditor = new BrowserWindow({
-                    ...commonChildOptions,
-                    width: 353,
-                    height: 720,
-                    modal: false,
+            case 'preferences': {
+                // The reference at 2x is 861x679; the sidebar needs its gutter, hence 900.
+                const preferences = new BrowserWindow({
+                    width: 900,
+                    height: 680,
+                    minWidth: 820,
+                    minHeight: 560,
+                    show: false,
+                    frame: true,
+                    titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
+                    trafficLightPosition: { x: 20, y: 22 },
+                    transparent: false,
+                    backgroundColor: '#272424',
+                    resizable: true,
+                    fullscreenable: false,
+                    alwaysOnTop: false,
+                    skipTaskbar: false,
                     parent: undefined,
-                    alwaysOnTop: true,
-                    titleBarOverlay: false,
+                    title: 'Epsilon Preferences',
+                    webPreferences: { ...commonChildOptions.webPreferences },
                 });
-
-                shortcutEditor.setContentProtection(isContentProtectionOn);
-                shortcutEditor.setVisibleOnAllWorkspaces(true,{visibleOnFullScreen:true});
-                if (process.platform === 'darwin') {
-                    shortcutEditor.setWindowButtonVisibility(false);
-                }
-
-                const loadOptions = { query: { view: 'shortcut-settings' } };
-                if (!shouldUseLiquidGlass) {
-                    shortcutEditor.loadFile(path.join(__dirname, '../ui/app/content.html'), loadOptions);
-                } else {
-                    loadOptions.query.glass = 'true';
-                    shortcutEditor.loadFile(path.join(__dirname, '../ui/app/content.html'), loadOptions);
-                    shortcutEditor.webContents.once('did-finish-load', () => {
-                        const viewId = liquidGlass.addView(shortcutEditor.getNativeWindowHandle());
-                        if (viewId !== -1) {
-                            liquidGlass.unstable_setVariant(viewId, liquidGlass.GlassMaterialVariant.bubbles);
-                        }
-                    });
-                }
-
-                windowPool.set('shortcut-settings', shortcutEditor);
+                preferences.setContentProtection(isContentProtectionOn);
+                preferences.setMenuBarVisibility(false);
+                // The overlay lives on every Space; its preferences follow it.
+                preferences.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+                // The red light hides the window; the app keeps its state.
+                preferences.on('close', (e) => {
+                    if (isQuitting) return;
+                    e.preventDefault();
+                    internalBridge.emit('window:requestVisibility', { name: 'preferences', visible: false });
+                });
+                const prefsLoadOptions = { query: { view: 'preferences' } };
+                preferences.loadFile(path.join(__dirname, '../ui/app/content.html'), prefsLoadOptions).catch(console.error);
+                windowPool.set('preferences', preferences);
                 if (DEVTOOLS_ENABLED) {
-                    shortcutEditor.webContents.openDevTools({ mode: 'detach' });
+                    preferences.webContents.openDevTools({ mode: 'detach' });
                 }
                 break;
             }
@@ -645,19 +574,13 @@ function createFeatureWindows(header, namesToCreate) {
         createFeatureWindow(namesToCreate);
     } else {
         createFeatureWindow('listen');
-        createFeatureWindow('ask');
-        createFeatureWindow('settings');
-        createFeatureWindow('shortcut-settings');
+        createFeatureWindow('preferences');
         createFeatureWindow('palette');
     }
 }
 
 function destroyFeatureWindows() {
-    const featureWindows = ['listen','ask','settings','shortcut-settings'];
-    if (settingsHideTimer) {
-        clearTimeout(settingsHideTimer);
-        settingsHideTimer = null;
-    }
+    const featureWindows = ['listen','ask','preferences'];
     featureWindows.forEach(name=>{
         const win = windowPool.get(name);
         if (win && !win.isDestroyed()) win.destroy();
@@ -681,9 +604,12 @@ function getCurrentDisplay(window) {
 
 
 
+// The composer header: two bands, 56 + 48 tall, at the reference's 2x scale.
+// HeaderController resizes to the same numbers when it shows the main header.
+const HEADER_HEIGHT        = 104;
+const DEFAULT_WINDOW_WIDTH = 692;
+
 function createWindows() {
-    const HEADER_HEIGHT        = 47;
-    const DEFAULT_WINDOW_WIDTH = 353;
 
     const primaryDisplay = screen.getPrimaryDisplay();
     const { y: workAreaY, width: screenWidth } = primaryDisplay.workArea;
@@ -760,7 +686,7 @@ function createWindows() {
     setupWindowController(windowPool, layoutManager, movementManager);
 
     if (currentHeaderState === 'main') {
-        createFeatureWindows(header, ['listen', 'ask', 'settings', 'shortcut-settings', 'palette']);
+        createFeatureWindows(header, ['listen', 'preferences', 'palette']);
     }
 
     header.setContentProtection(isContentProtectionOn);
@@ -838,11 +764,15 @@ module.exports = {
     createWindows,
     windowPool,
     toggleContentProtection,
+    setContentProtection,
     resizeHeaderWindow,
     getContentProtectionStatus,
-    showSettingsWindow,
-    hideSettingsWindow,
-    cancelHideSettingsWindow,
+    openActivityPage,
+    openPreferences,
+    openPreferencesFromOverlay,
+    returnToChat,
+    closePreferences,
+    togglePreferences,
     openLoginPage,
     moveWindowStep,
     handleHeaderStateChanged,

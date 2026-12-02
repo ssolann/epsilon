@@ -18,6 +18,9 @@ module.exports = {
   initialize() {
     // Settings Service
     ipcMain.handle('settings:getPresets', async () => await settingsService.getPresets());
+    ipcMain.handle('settings:createPreset', async (event, { title, prompt }) => await settingsService.createPreset(title, prompt));
+    ipcMain.handle('settings:updatePreset', async (event, { id, title, prompt }) => await settingsService.updatePreset(id, title, prompt));
+    ipcMain.handle('settings:deletePreset', async (event, id) => await settingsService.deletePreset(id));
     ipcMain.handle('settings:get-auto-update', async () => await settingsService.getAutoUpdateSetting());
     ipcMain.handle('settings:set-auto-update', async (event, isEnabled) => await settingsService.setAutoUpdateSetting(isEnabled));  
     ipcMain.handle('settings:get-model-settings', async () => await settingsService.getModelSettings());
@@ -31,9 +34,36 @@ module.exports = {
     // Shortcuts
     ipcMain.handle('settings:getCurrentShortcuts', async () => await shortcutsService.loadKeybinds());
     ipcMain.handle('shortcut:getDefaultShortcuts', async () => await shortcutsService.handleRestoreDefaults());
-    ipcMain.handle('shortcut:closeShortcutSettingsWindow', async () => await shortcutsService.closeShortcutSettingsWindow());
-    ipcMain.handle('shortcut:openShortcutSettingsWindow', async () => await shortcutsService.openShortcutSettingsWindow());
-    ipcMain.handle('shortcut:saveShortcuts', async (event, newKeybinds) => await shortcutsService.handleSaveShortcuts(newKeybinds));
+    ipcMain.handle('shortcut:getRows', async () => await shortcutsService.getRows());
+    ipcMain.handle('shortcut:saveOne', async (event, { id, accelerator }) => await shortcutsService.saveOne(id, accelerator));
+    ipcMain.handle('shortcut:resetOne', async (event, id) => await shortcutsService.resetOne(id));
+    ipcMain.handle('shortcut:beginCapture', async () => shortcutsService.beginCapture());
+    ipcMain.handle('shortcut:endCapture', async () => await shortcutsService.endCapture());
+    ipcMain.handle('settings:get-auto-hide', async () => await settingsService.getAutoHideOnScreenShare());
+    ipcMain.handle('settings:set-auto-hide', async (event, enabled) => await settingsService.setAutoHideOnScreenShare(enabled));
+    ipcMain.handle('settings:get-login-item', async () => app.getLoginItemSettings().openAtLogin);
+    ipcMain.handle('settings:set-login-item', async (event, enabled) => {
+        app.setLoginItemSettings({ openAtLogin: Boolean(enabled) });
+        return app.getLoginItemSettings().openAtLogin;
+    });
+    ipcMain.handle('app:get-info', async () => ({
+        version: app.getVersion(),
+        platform: process.platform,
+        packaged: app.isPackaged,
+        electron: process.versions.electron,
+    }));
+    ipcMain.handle('update:check', async () => {
+        if (!app.isPackaged) return { status: 'unpackaged' };
+        try {
+            const { autoUpdater } = require('electron-updater');
+            const result = await autoUpdater.checkForUpdates();
+            const latest = result?.updateInfo?.version;
+            if (latest && latest !== app.getVersion()) return { status: 'available', version: latest };
+            return { status: 'latest' };
+        } catch (error) {
+            return { status: 'error', error: error.message };
+        }
+    });
     ipcMain.handle('shortcut:toggleAllWindowsVisibility', async () => await shortcutsService.toggleAllWindowsVisibility());
     ipcMain.handle('shortcut:runAction', async (event, id) => await shortcutsService.runAction(id));
     ipcMain.on('palette:close', () => shortcutsService.closePalette());
@@ -86,9 +116,14 @@ module.exports = {
     // Ask
     ipcMain.handle('ask:sendQuestionFromAsk', async (event, userPrompt) => await askService.sendMessage(userPrompt));
     ipcMain.handle('ask:sendQuestionFromSummary', async (event, userPrompt) => await askService.sendMessage(userPrompt));
-    ipcMain.handle('ask:toggleAskButton', async () => await askService.toggleAskButton());
     ipcMain.handle('ask:closeAskWindow',  async () => await askService.closeAskWindow());
+    ipcMain.handle('ask:expandConversation', () => askService.expandConversation());
+    ipcMain.handle('ask:newChat', () => askService.startNewChat());
+    ipcMain.handle('ask:stop', () => askService.stopResponse());
     ipcMain.handle('ask:captureScreenshot', async (event, options = {}) => await askService.captureScreenshot(options));
+    ipcMain.handle('ask:getState', () => askService.getState());
+    ipcMain.handle('ask:setUseScreenContext', async (event, enabled) => await askService.setUseScreenContext(enabled));
+    askService.loadPreferences().catch(error => console.warn('[FeatureBridge] Ask preferences:', error.message));
     
     // Listen
     ipcMain.handle('listen:sendMicAudio', async (event, { data, mimeType }) => await listenService.handleSendMicAudioContent(data, mimeType));

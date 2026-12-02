@@ -1,15 +1,6 @@
 import { html, css, LitElement } from '../assets/lit-core-2.7.4.min.js';
-
-const KEY_GLYPHS = {
-    Cmd: '⌘', Command: '⌘', CommandOrControl: '⌘',
-    Ctrl: '⌃', Control: '⌃',
-    Alt: '⌥', Option: '⌥',
-    Shift: '⇧',
-    Enter: '↵', Return: '↵',
-    Backspace: '⌫', Delete: '⌦', Tab: '⇥', Escape: '⎋', Esc: '⎋',
-    Up: '↑', Down: '↓', Left: '←', Right: '→',
-    Space: '␣',
-};
+import { accelGlyphs } from '../../features/shortcuts/accelerator.js';
+import { overlayTokens, overlayPanel, overlayControls } from '../styles/tokens.js';
 
 /** Pure filter, duplicated from src/features/shortcuts/actions.js (renderer has no require). */
 function filterItems(items, query) {
@@ -21,50 +12,47 @@ function filterItems(items, query) {
     });
 }
 
+/** The command palette: one search field over the shortcut table. */
 export class PaletteView extends LitElement {
-    static styles = css`
-        * { font-family: 'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-            box-sizing: border-box; user-select: none; }
+    static styles = [overlayTokens, overlayPanel, overlayControls, css`
+        * { user-select: none; }
         /* 100vh, not 100%: the host page gives body no definite height, so a percentage
            resolves to auto, the container grows to its content, and the whole document
            scrolls instead of .list (search bar scrolls away, wrap-around lands short). */
-        :host { display: block; width: 100%; height: 100vh; color: white; }
+        :host { display: block; width: 100%; height: 100vh; }
 
-        .container {
-            display: flex; flex-direction: column; height: 100%;
-            background: rgba(20, 20, 20, 0.92); border-radius: 12px;
-            outline: 0.5px rgba(255, 255, 255, 0.2) solid; outline-offset: -1px;
-            overflow: hidden;
-        }
+        .panel { display: flex; flex-direction: column; height: 100%; }
         .search {
-            display: flex; align-items: center; gap: 8px; padding: 10px 12px;
-            border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+            display: flex; align-items: center; gap: 8px;
+            height: 48px;
+            padding: 0 12px 0 16px;
+            background: var(--band-top);
         }
         .search input {
-            flex: 1; background: transparent; border: none; outline: none;
-            color: white; font-size: 13px;
+            flex: 1; min-width: 0;
+            background: transparent; border: none; outline: none;
+            color: var(--text); font: inherit; font-size: 14px; font-weight: 500;
+            cursor: text; user-select: text;
         }
-        .search input::placeholder { color: rgba(255, 255, 255, 0.4); }
-        .hint { font-size: 10px; color: rgba(255, 255, 255, 0.4); }
+        .search input::placeholder { color: var(--text-2); }
+        .hint { display: flex; gap: 4px; }
 
-        .list { flex: 1; min-height: 0; overflow-y: auto; padding: 6px; }
+        .list { flex: 1; min-height: 0; overflow-y: auto; padding: 8px; }
         .row {
-            display: flex; align-items: center; justify-content: space-between;
-            padding: 7px 10px; border-radius: 7px; font-size: 12.5px; cursor: default;
-            color: rgba(255, 255, 255, 0.9);
+            display: flex; align-items: center; justify-content: space-between; gap: 12px;
+            height: 36px;
+            padding: 0 10px;
+            border-radius: var(--radius-tile);
+            font-size: 13px;
+            color: var(--text);
+            cursor: default;
         }
-        .row.selected { background: rgba(255, 255, 255, 0.14); }
-        .row:hover { background: rgba(255, 255, 255, 0.08); }
-        .keys { display: flex; gap: 3px; }
-        .key {
-            min-width: 18px; height: 18px; padding: 0 4px; border-radius: 4px;
-            background: rgba(255, 255, 255, 0.12); color: rgba(255, 255, 255, 0.8);
-            font-size: 11px; display: grid; place-items: center;
-        }
-        .empty { padding: 18px; text-align: center; font-size: 12px; color: rgba(255, 255, 255, 0.4); }
-
-        :host-context(body.has-glass) .container { background: transparent; outline: none; }
-    `;
+        .row.selected { background: var(--control); }
+        .row:hover:not(.selected) { background: var(--hover); }
+        .row span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .keys { display: flex; gap: 4px; flex: 0 0 auto; }
+        .empty { padding: 20px; text-align: center; font-size: 13px; color: var(--text-2); }
+    `];
 
     static properties = {
         items: { type: Array, state: true },
@@ -166,23 +154,24 @@ export class PaletteView extends LitElement {
     }
 
     _renderKeys(accelerator) {
-        if (!accelerator) return html``;
-        return html`<div class="keys">${accelerator.split('+').map(k => html`<span class="key">${KEY_GLYPHS[k] || k}</span>`)}</div>`;
+        const caps = accelGlyphs(accelerator);
+        if (!caps.length) return html``;
+        return html`<div class="keys">${caps.map(k => html`<span class="keycap">${k}</span>`)}</div>`;
     }
 
     render() {
         const items = this.visibleItems;
         return html`
-            <div class="container" @keydown=${this._onKeyDown}>
+            <div class="panel" @keydown=${this._onKeyDown}>
                 <div class="search">
-                    <input type="text" placeholder="Type an action…" .value=${this.query} @input=${this._onInput} autofocus />
-                    <span class="hint">↑↓ Enter · Esc</span>
+                    <input type="text" placeholder="Search actions" aria-label="Search actions" .value=${this.query} @input=${this._onInput} autofocus />
+                    <span class="hint" aria-hidden="true"><span class="keycap">↑</span><span class="keycap">↓</span><span class="keycap">↵</span></span>
                 </div>
-                <div class="list">
+                <div class="list scroll" role="listbox">
                     ${items.length === 0
                         ? html`<div class="empty">No matching actions</div>`
                         : items.map((item, i) => html`
-                            <div class="row ${i === this.selectedIndex ? 'selected' : ''}"
+                            <div class="row ${i === this.selectedIndex ? 'selected' : ''}" role="option" aria-selected=${i === this.selectedIndex}
                                  @mouseenter=${() => { this.selectedIndex = i; }}
                                  @click=${() => this._run(item)}>
                                 <span>${item.label}</span>

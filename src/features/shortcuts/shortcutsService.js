@@ -2,7 +2,7 @@ const { globalShortcut, screen } = require('electron');
 const shortcutsRepository = require('./repositories');
 const internalBridge = require('../../bridge/internalBridge');
 const askService = require('../ask/askService');
-const { defaultKeybinds, migrateKeybinds, paletteItems, labelFor } = require('./actions');
+const { defaultKeybinds, migrateKeybinds, paletteItems, shortcutRows } = require('./actions');
 
 
 class ShortcutsService {
@@ -22,35 +22,47 @@ class ShortcutsService {
         console.log('[ShortcutsService] Initialized with dependencies and event listener.');
     }
 
-    async openShortcutSettingsWindow () {
+    /** Rows for the Keyboard Shortcuts page, from the saved keybinds. */
+    async getRows() {
         const keybinds = await this.loadKeybinds();
-        const shortcutWin = this.windowPool.get('shortcut-settings');
-        const labels = Object.fromEntries(Object.keys(keybinds).map(id => [id, labelFor(id)]));
-        shortcutWin.webContents.send('shortcut:loadShortcuts', keybinds, labels);
+        return shortcutRows(keybinds, process.platform);
+    }
 
+    /**
+     * While the editor captures a key chord, no global shortcut may fire, or
+     * pressing the current binding would run it instead of rebinding it.
+     */
+    beginCapture() {
+        this.capturing = true;
         globalShortcut.unregisterAll();
-        internalBridge.emit('window:requestVisibility', { name: 'shortcut-settings', visible: true });
-        console.log('[ShortcutsService] Shortcut settings window opened.');
         return { success: true };
     }
 
-    async closeShortcutSettingsWindow () {
+    async endCapture() {
+        this.capturing = false;
         await this.registerShortcuts();
-        internalBridge.emit('window:requestVisibility', { name: 'shortcut-settings', visible: false });
-        console.log('[ShortcutsService] Shortcut settings window closed.');
         return { success: true };
     }
 
-    async handleSaveShortcuts(newKeybinds) {
-        try {
-            await this.saveKeybinds(newKeybinds);
-            await this.closeShortcutSettingsWindow();
-            return { success: true };
-        } catch (error) {
-            console.error("Failed to save shortcuts:", error);
-            await this.closeShortcutSettingsWindow();
-            return { success: false, error: error.message };
-        }
+    /**
+     * Bind one action and re-register everything. Returns the refreshed rows
+     * plus `refused` when the OS would not take the key (another app owns it).
+     */
+    async saveOne(id, accelerator) {
+        const keybinds = await this.loadKeybinds();
+        if (!(id in keybinds)) return { success: false, error: `Unknown action: ${id}` };
+        keybinds[id] = accelerator || '';
+        await this.saveKeybinds(keybinds);
+        this.capturing = false;
+        await this.registerShortcuts();
+        const refused = Boolean(accelerator) && !globalShortcut.isRegistered(accelerator);
+        return { success: true, refused, rows: shortcutRows(keybinds, process.platform) };
+    }
+
+    async resetOne(id) {
+        const defaults = this.getDefaultKeybinds();
+        if (!(id in defaults)) return { success: false, error: `Unknown action: ${id}` };
+        return this.saveOne(id, defaults[id]);
     }
 
     async handleRestoreDefaults() {
@@ -172,24 +184,24 @@ class ShortcutsService {
                 };
                 break;
             case 'toggleSettings':
+                // Same handoff as the composer's logo: the chat goes away, Preferences takes its place.
                 callback = () => {
-                    const settings = this.windowPool.get('settings');
-                    const visible = settings && !settings.isDestroyed() && settings.isVisible();
-                    internalBridge.emit('window:requestVisibility', { name: 'settings', visible: !visible });
+                    const windowManager = require('../../window/windowManager');
+                    windowManager.openPreferencesFromOverlay();
                 };
                 break;
             case 'toggleVisibility':
                 callback = () => this.toggleAllWindowsVisibility();
                 break;
             case 'nextStep':
-                callback = () => askService.toggleAskButton(true);
+                callback = () => askService.requestSubmitFromComposer();
                 break;
             case 'newChat':
                 callback = () => askService.startNewChat();
                 break;
             case 'scrollUp':
                 callback = () => {
-                    const askWindow = this.windowPool.get('ask');
+                    const askWindow = this.windowPool.get('header');
                     if (askWindow && !askWindow.isDestroyed() && askWindow.isVisible()) {
                         askWindow.webContents.send('scroll-response-up');
                     }
@@ -197,7 +209,7 @@ class ShortcutsService {
                 break;
             case 'scrollDown':
                 callback = () => {
-                    const askWindow = this.windowPool.get('ask');
+                    const askWindow = this.windowPool.get('header');
                     if (askWindow && !askWindow.isDestroyed() && askWindow.isVisible()) {
                         askWindow.webContents.send('scroll-response-down');
                     }

@@ -1,422 +1,81 @@
 import { html, css, LitElement } from '../assets/lit-core-2.7.4.min.js';
+import { overlayTokens, overlayPanel, overlayControls, overlayMarkdown } from '../styles/tokens.js';
 import './stt/SttView.js';
 import './summary/SummaryView.js';
 
 export class ListenView extends LitElement {
-    static styles = css`
-        :host {
-            display: block;
-            width: 400px;
-            transform: translate3d(0, 0, 0);
-            backface-visibility: hidden;
-            transition: transform 0.2s cubic-bezier(0.23, 1, 0.32, 1), opacity 0.2s ease-out;
-            will-change: transform, opacity;
-        }
+    static styles = [overlayTokens, overlayPanel, overlayControls, overlayMarkdown, css`
+        :host { display: block; width: 400px; }
+        * { cursor: default; user-select: none; }
 
-        :host(.hiding) {
-            animation: slideUp 0.3s cubic-bezier(0.4, 0, 0.6, 1) forwards;
-        }
-
-        :host(.showing) {
-            animation: slideDown 0.35s cubic-bezier(0.34, 1.56, 0.64, 1) forwards;
-        }
-
-        :host(.hidden) {
-            opacity: 0;
-            transform: translateY(-150%) scale(0.85);
-            pointer-events: none;
-        }
-
-
-        * {
-            font-family: 'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-            cursor: default;
-            user-select: none;
-        }
-
-/* Allow text selection in insights responses */
-.insights-container, .insights-container *, .markdown-content {
-    user-select: text !important;
-    cursor: text !important;
-}
-
-/* highlight.js 스타일 추가 */
-.insights-container pre {
-    background: rgba(0, 0, 0, 0.4) !important;
-    border-radius: 8px !important;
-    padding: 12px !important;
-    margin: 8px 0 !important;
-    overflow-x: auto !important;
-    border: 1px solid rgba(255, 255, 255, 0.1) !important;
-    white-space: pre !important;
-    word-wrap: normal !important;
-    word-break: normal !important;
-}
-
-.insights-container code {
-    font-family: 'Monaco', 'Menlo', 'Consolas', monospace !important;
-    font-size: 11px !important;
-    background: transparent !important;
-    white-space: pre !important;
-    word-wrap: normal !important;
-    word-break: normal !important;
-}
-
-.insights-container pre code {
-    white-space: pre !important;
-    word-wrap: normal !important;
-    word-break: normal !important;
-    display: block !important;
-}
-
-.insights-container p code {
-    background: rgba(255, 255, 255, 0.1) !important;
-    padding: 2px 4px !important;
-    border-radius: 3px !important;
-    color: #ffd700 !important;
-}
-
-.hljs-keyword {
-    color: #ff79c6 !important;
-}
-
-.hljs-string {
-    color: #f1fa8c !important;
-}
-
-.hljs-comment {
-    color: #6272a4 !important;
-}
-
-.hljs-number {
-    color: #bd93f9 !important;
-}
-
-.hljs-function {
-    color: #50fa7b !important;
-}
-
-.hljs-title {
-    color: #50fa7b !important;
-}
-
-.hljs-variable {
-    color: #8be9fd !important;
-}
-
-.hljs-built_in {
-    color: #ffb86c !important;
-}
-
-.hljs-attr {
-    color: #50fa7b !important;
-}
-
-.hljs-tag {
-    color: #ff79c6 !important;
-}
         .assistant-container {
             display: flex;
             flex-direction: column;
-            color: #ffffff;
-            box-sizing: border-box;
-            position: relative;
-            background: rgba(0, 0, 0, 0.6);
+            width: 100%;
+            height: 100%;
+            background: var(--band-bottom);
+            border-radius: var(--radius-shell);
+            backdrop-filter: blur(24px) saturate(1.2);
+            box-shadow: 0 1px 0 rgba(255, 255, 255, 0.06) inset, 0 8px 24px rgba(0, 0, 0, 0.28);
             overflow: hidden;
-            border-radius: 12px;
-            width: 100%;
-            height: 100%;
         }
-
-        .assistant-container::after {
-            content: '';
-            position: absolute;
-            top: 0;
-            left: 0;
-            right: 0;
-            bottom: 0;
-            border-radius: 12px;
-            padding: 1px;
-            background: linear-gradient(169deg, rgba(255, 255, 255, 0.17) 0%, rgba(255, 255, 255, 0.08) 50%, rgba(255, 255, 255, 0.17) 100%);
-            -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
-            -webkit-mask-composite: destination-out;
-            mask-composite: exclude;
-            pointer-events: none;
-        }
-
-        .assistant-container::before {
-            content: '';
-            position: absolute;
-            top: 0;
-            left: 0;
-            right: 0;
-            bottom: 0;
-            width: 100%;
-            height: 100%;
-            background: rgba(0, 0, 0, 0.15);
-            box-shadow: 0 8px 32px rgba(0, 0, 0, 0.3);
-            border-radius: 12px;
-            z-index: -1;
-        }
+        @media (prefers-reduced-transparency: reduce) { .assistant-container { backdrop-filter: none; } }
 
         .top-bar {
+            -webkit-app-region: drag;
             display: flex;
+            align-items: center;
             justify-content: space-between;
-            align-items: center;
-            padding: 6px 16px;
-            min-height: 32px;
-            position: relative;
-            z-index: 1;
-            width: 100%;
-            box-sizing: border-box;
-            flex-shrink: 0;
-            border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+            gap: 8px;
+            height: 44px;
+            padding: 0 8px 0 16px;
+            flex: 0 0 auto;
+            border-bottom: 1px solid var(--hairline);
         }
-
         .bar-left-text {
-            color: white;
-            font-size: 13px;
-            font-family: 'Helvetica Neue', sans-serif;
-            font-weight: 500;
-            position: relative;
-            overflow: hidden;
-            white-space: nowrap;
-            flex: 1;
+            flex: 1 1 auto;
             min-width: 0;
-            max-width: 200px;
-        }
-
-        .bar-left-text-content {
-            display: inline-block;
-            transition: transform 0.3s ease;
-        }
-
-        .bar-left-text-content.slide-in {
-            animation: slideIn 0.3s ease forwards;
-        }
-
-        .bar-controls {
-            display: flex;
-            gap: 4px;
-            align-items: center;
-            flex-shrink: 0;
-            width: 120px;
-            justify-content: flex-end;
-            box-sizing: border-box;
-            padding: 4px;
-        }
-
-        .toggle-button {
-            display: flex;
-            align-items: center;
-            gap: 5px;
-            background: transparent;
-            color: rgba(255, 255, 255, 0.9);
-            border: none;
-            outline: none;
-            box-shadow: none;
-            padding: 4px 8px;
-            border-radius: 5px;
-            font-size: 11px;
+            font-size: 13px;
             font-weight: 500;
-            cursor: pointer;
-            height: 24px;
+            color: var(--text);
             white-space: nowrap;
-            transition: background-color 0.15s ease;
-            justify-content: center;
-        }
-
-        .toggle-button:hover {
-            background: rgba(255, 255, 255, 0.1);
-        }
-
-        .toggle-button svg {
-            flex-shrink: 0;
-            width: 12px;
-            height: 12px;
-        }
-
-        .copy-button {
-            background: transparent;
-            color: rgba(255, 255, 255, 0.9);
-            border: none;
-            outline: none;
-            box-shadow: none;
-            padding: 4px;
-            border-radius: 3px;
-            cursor: pointer;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            min-width: 24px;
-            height: 24px;
-            flex-shrink: 0;
-            transition: background-color 0.15s ease;
-            position: relative;
             overflow: hidden;
+            text-overflow: ellipsis;
         }
+        .bar-left-text-content { display: inline-block; }
+        .bar-controls { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; }
+        .toggle-button {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            height: 28px;
+            padding: 0 10px;
+            border-radius: var(--radius-tile);
+            font-size: 12px;
+            font-weight: 500;
+            color: var(--text-2);
+            white-space: nowrap;
+        }
+        .toggle-button:hover { background: var(--hover); color: var(--text); }
+        .toggle-button svg { width: 14px; height: 14px; flex: 0 0 auto; }
+        .copy-button {
+            position: relative;
+            display: grid;
+            place-items: center;
+            width: 28px;
+            height: 28px;
+            border-radius: var(--radius-tile);
+            color: var(--text-2);
+        }
+        .copy-button:hover { background: var(--hover); color: var(--text); }
+        .copy-button svg { position: absolute; width: 15px; height: 15px; transition: opacity var(--fast) var(--ease), transform var(--fast) var(--ease); }
+        .copy-button .check-icon { opacity: 0; transform: scale(0.6); }
+        .copy-button.copied .copy-icon { opacity: 0; transform: scale(0.6); }
+        .copy-button.copied .check-icon { opacity: 1; transform: none; }
+        .timer { font-family: var(--mono); font-size: 11px; color: var(--text-2); font-variant-numeric: tabular-nums; }
 
-        .copy-button:hover {
-            background: rgba(255, 255, 255, 0.15);
-        }
-
-        .copy-button svg {
-            position: absolute;
-            top: 50%;
-            left: 50%;
-            transform: translate(-50%, -50%);
-            transition: opacity 0.2s ease-in-out, transform 0.2s ease-in-out;
-        }
-
-        .copy-button .check-icon {
-            opacity: 0;
-            transform: translate(-50%, -50%) scale(0.5);
-        }
-
-        .copy-button.copied .copy-icon {
-            opacity: 0;
-            transform: translate(-50%, -50%) scale(0.5);
-        }
-
-        .copy-button.copied .check-icon {
-            opacity: 1;
-            transform: translate(-50%, -50%) scale(1);
-        }
-
-        .timer {
-            font-family: 'Monaco', 'Menlo', monospace;
-            font-size: 10px;
-            color: rgba(255, 255, 255, 0.7);
-        }
-        
-        /* ────────────────[ GLASS BYPASS ]─────────────── */
-        :host-context(body.has-glass) .assistant-container,
-        :host-context(body.has-glass) .top-bar,
-        :host-context(body.has-glass) .toggle-button,
-        :host-context(body.has-glass) .copy-button,
-        :host-context(body.has-glass) .transcription-container,
-        :host-context(body.has-glass) .insights-container,
-        :host-context(body.has-glass) .stt-message,
-        :host-context(body.has-glass) .outline-item,
-        :host-context(body.has-glass) .request-item,
-        :host-context(body.has-glass) .markdown-content,
-        :host-context(body.has-glass) .insights-container pre,
-        :host-context(body.has-glass) .insights-container p code,
-        :host-context(body.has-glass) .insights-container pre code {
-            background: transparent !important;
-            border: none !important;
-            outline: none !important;
-            box-shadow: none !important;
-            filter: none !important;
-            backdrop-filter: none !important;
-        }
-
-        :host-context(body.has-glass) .assistant-container::before,
-        :host-context(body.has-glass) .assistant-container::after {
-            display: none !important;
-        }
-
-        :host-context(body.has-glass) .toggle-button:hover,
-        :host-context(body.has-glass) .copy-button:hover,
-        :host-context(body.has-glass) .outline-item:hover,
-        :host-context(body.has-glass) .request-item.clickable:hover,
-        :host-context(body.has-glass) .markdown-content:hover {
-            background: transparent !important;
-            transform: none !important;
-        }
-
-        :host-context(body.has-glass) .transcription-container::-webkit-scrollbar-track,
-        :host-context(body.has-glass) .transcription-container::-webkit-scrollbar-thumb,
-        :host-context(body.has-glass) .insights-container::-webkit-scrollbar-track,
-        :host-context(body.has-glass) .insights-container::-webkit-scrollbar-thumb {
-            background: transparent !important;
-        }
-        :host-context(body.has-glass) * {
-            animation: none !important;
-            transition: none !important;
-            transform: none !important;
-            filter: none !important;
-            backdrop-filter: none !important;
-            box-shadow: none !important;
-        }
-
-        :host-context(body.has-glass) .assistant-container,
-        :host-context(body.has-glass) .stt-message,
-        :host-context(body.has-glass) .toggle-button,
-        :host-context(body.has-glass) .copy-button {
-            border-radius: 0 !important;
-        }
-
-        :host-context(body.has-glass) ::-webkit-scrollbar,
-        :host-context(body.has-glass) ::-webkit-scrollbar-track,
-        :host-context(body.has-glass) ::-webkit-scrollbar-thumb {
-            background: transparent !important;
-            width: 0 !important;      /* 스크롤바 자체 숨기기 */
-        }
-        :host-context(body.has-glass) .assistant-container,
-        :host-context(body.has-glass) .top-bar,
-        :host-context(body.has-glass) .toggle-button,
-        :host-context(body.has-glass) .copy-button,
-        :host-context(body.has-glass) .transcription-container,
-        :host-context(body.has-glass) .insights-container,
-        :host-context(body.has-glass) .stt-message,
-        :host-context(body.has-glass) .outline-item,
-        :host-context(body.has-glass) .request-item,
-        :host-context(body.has-glass) .markdown-content,
-        :host-context(body.has-glass) .insights-container pre,
-        :host-context(body.has-glass) .insights-container p code,
-        :host-context(body.has-glass) .insights-container pre code {
-            background: transparent !important;
-            border: none !important;
-            outline: none !important;
-            box-shadow: none !important;
-            filter: none !important;
-            backdrop-filter: none !important;
-        }
-
-        :host-context(body.has-glass) .assistant-container::before,
-        :host-context(body.has-glass) .assistant-container::after {
-            display: none !important;
-        }
-
-        :host-context(body.has-glass) .toggle-button:hover,
-        :host-context(body.has-glass) .copy-button:hover,
-        :host-context(body.has-glass) .outline-item:hover,
-        :host-context(body.has-glass) .request-item.clickable:hover,
-        :host-context(body.has-glass) .markdown-content:hover {
-            background: transparent !important;
-            transform: none !important;
-        }
-
-        :host-context(body.has-glass) .transcription-container::-webkit-scrollbar-track,
-        :host-context(body.has-glass) .transcription-container::-webkit-scrollbar-thumb,
-        :host-context(body.has-glass) .insights-container::-webkit-scrollbar-track,
-        :host-context(body.has-glass) .insights-container::-webkit-scrollbar-thumb {
-            background: transparent !important;
-        }
-        :host-context(body.has-glass) * {
-            animation: none !important;
-            transition: none !important;
-            transform: none !important;
-            filter: none !important;
-            backdrop-filter: none !important;
-            box-shadow: none !important;
-        }
-
-        :host-context(body.has-glass) .assistant-container,
-        :host-context(body.has-glass) .stt-message,
-        :host-context(body.has-glass) .toggle-button,
-        :host-context(body.has-glass) .copy-button {
-            border-radius: 0 !important;
-        }
-
-        :host-context(body.has-glass) ::-webkit-scrollbar,
-        :host-context(body.has-glass) ::-webkit-scrollbar-track,
-        :host-context(body.has-glass) ::-webkit-scrollbar-thumb {
-            background: transparent !important;
-            width: 0 !important;
-        }
-    `;
+        :host-context(body.has-glass) .assistant-container { background: transparent !important; backdrop-filter: none !important; box-shadow: none !important; }
+    `];
 
     static properties = {
         viewMode: { type: String },
