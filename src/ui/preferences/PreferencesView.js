@@ -15,7 +15,7 @@ const PAGES = [
     { id: 'general',  label: 'General',            icon: 'gear',     tint: 'gray',   hero: true,
       blurb: 'How Epsilon behaves on this Mac: updates, undetectability, and what happens when you share your screen.' },
     { id: 'models',   label: 'Models',             icon: 'cpu',      tint: 'indigo', hero: true,
-      blurb: 'The language and speech models Epsilon runs, local or with your own keys.' },
+      blurb: 'API keys for cloud providers, models that run on this Mac, and which model answers and transcribes.' },
     { id: 'modes',    label: 'Modes',              icon: 'sliders',  tint: 'purple', hero: true,
       blurb: 'Prompt presets that shape how Epsilon answers in different kinds of meetings.' },
     { id: 'keyboard', label: 'Keyboard Shortcuts', icon: 'keyboard', tint: 'gray',   hero: false },
@@ -67,10 +67,14 @@ export class PreferencesView extends LitElement {
             --tint-green: #30d158;
             --tint-blue: #0a84ff;
 
+            /* The sidebar takes about a quarter of the window, as in the reference,
+               within limits; the gutters breathe with the window too. */
+            --gutter: clamp(12px, 2.2vw, 20px);
+            box-sizing: border-box;
             display: grid;
-            grid-template-columns: 208px 1fr;
-            gap: 20px;
-            padding: 8px 20px 8px 8px;
+            grid-template-columns: clamp(176px, 23vw, 220px) minmax(0, 1fr);
+            gap: var(--gutter);
+            padding: 8px var(--gutter) 8px 8px;
             width: 100vw;
             height: 100vh;
             background: var(--pref-bg);
@@ -134,9 +138,11 @@ export class PreferencesView extends LitElement {
             cursor: pointer;
             transition: background-color 120ms ease-out;
         }
+        .nav-item > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
         .nav-item:hover { background: rgba(255,255,255,.04); }
         .nav-item[aria-current="page"] { background: var(--pref-selected); }
         .nav-icon {
+            flex: 0 0 auto;
             width: 22px; height: 22px;
             border-radius: 6px;
             display: grid; place-items: center;
@@ -188,9 +194,10 @@ export class PreferencesView extends LitElement {
         .nav-arrows button:hover:not(:disabled) { background: var(--pref-control-hover); }
         .nav-arrows button:disabled { color: var(--pref-text-3); cursor: default; }
         .nav-arrows .sep { width: 1px; height: 16px; background: var(--pref-text-3); opacity: .6; }
-        .topbar h1 { margin: 0; font-size: 17px; font-weight: 600; }
+        .topbar h1 { margin: 0; font-size: 17px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
         .to-chat {
             margin-left: auto;
+            flex: 0 0 auto;
             display: inline-flex; align-items: center; gap: 8px;
             height: 28px;
             padding: 0 14px 0 12px;
@@ -204,6 +211,11 @@ export class PreferencesView extends LitElement {
             transition: background-color 120ms ease-out;
         }
         .to-chat:hover { background: var(--pref-control-hover); }
+        @media (max-width: 880px) {
+            .to-chat { padding: 0 8px; }
+            .to-chat span { display: none; }
+            .account .sub { display: none; }
+        }
 
         .scroll {
             flex: 1 1 auto;
@@ -214,7 +226,7 @@ export class PreferencesView extends LitElement {
         }
         .scroll::-webkit-scrollbar { width: 10px; }
         .scroll::-webkit-scrollbar-thumb { background: rgba(255,255,255,.18); border-radius: 5px; border: 3px solid var(--pref-bg); }
-        .page { max-width: 760px; }
+        .page { max-width: 760px; min-width: 0; }
         .page-enter-a { animation: rise-a 220ms cubic-bezier(0.2, 0.7, 0.2, 1); }
         .page-enter-b { animation: rise-b 220ms cubic-bezier(0.2, 0.7, 0.2, 1); }
         @keyframes rise-a { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
@@ -319,7 +331,7 @@ export class PreferencesView extends LitElement {
                 </div>
                 <nav aria-label="Preferences">
                     ${visible.map(p => html`
-                        <button class="nav-item" aria-current=${p.id === this.page ? 'page' : nothing} @click=${() => this.go(p.id)}>
+                        <button class="nav-item" title=${p.label} aria-current=${p.id === this.page ? 'page' : nothing} @click=${() => this.go(p.id)}>
                             <span class="nav-icon ${p.tint}">${filledIcon(p.icon, 14)}</span>
                             <span>${p.label}</span>
                         </button>`)}
@@ -341,7 +353,7 @@ export class PreferencesView extends LitElement {
                     </button>
                 </header>
                 <div class="scroll">
-                    <div class="page ${this.flip ? 'page-enter-b' : 'page-enter-a'}">
+                    <div class="page ${this.flip ? 'page-enter-b' : 'page-enter-a'}" @navigate=${e => this.go(e.detail?.page)}>
                         ${def.hero ? html`
                             <div class="hero">
                                 <div class="tile ${def.tint}">${filledIcon(def.icon, 30)}</div>
