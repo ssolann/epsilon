@@ -135,14 +135,18 @@ One module-level instance, an `EventEmitter`:
   conversion, and the `system-audio-data` echo feed to the renderer on macOS.
 - `listenService`: a `gave_up` event (the supervisor stopped respawning), a
   `source_failed` event while macOS audio is running (the supervisor stopped
-  retrying that source), and an `error` event with `permission_denied` for
-  `mic`, `system`, `screen`, or `snapshot` during a listen session all close
-  the session and answer the header with
-  `listen:changeSessionResult { success: false, error }`, at most once per
-  session. A `state` with `reconnecting: true` and an `error` with
-  `device_lost` are logged only: the sidecar and the supervisor retry on their
-  own, and `update-status` has no renderer listener, so no transient status is
-  shown.
+  retrying it for now; it re-arms after 60 s), and an `error` event with
+  `permission_denied` for `mic` or `system` all close the session and answer
+  the header with `listen:changeSessionResult { success: false, closed: true,
+  error }`, at most once per session; a Stop click that arrives during that
+  close is ignored, the failure's answer settles the header. The mapping is
+  `captureFailure.js` (`captureFailureReason(ev, { audioRunning })`). A
+  `snapshot` permission denial is askService's business (system audio needs the
+  same Screen Recording grant, so a denial during a session arrives as
+  `system`). A `state` with `reconnecting: true` and an `error` with
+  `device_lost` or `sck_failed` are logged only: the sidecar and the supervisor
+  retry on their own, and `update-status` has no renderer listener, so no
+  transient status is shown.
 - `askService.captureScreenshot` on macOS: `captureSidecar.snapshot({ displayId,
   height: 384, quality: 80 })` where `displayId` is the display nearest the
   header window; returns the same `{ success, base64, width, height }` shape.

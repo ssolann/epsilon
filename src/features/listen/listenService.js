@@ -14,6 +14,8 @@ class ListenService {
         this.isInitializingSession = false;
 
         this.setupServiceCallbacks();
+        // The sidecar getter is lazy: subscribing spawns nothing.
+        if (process.platform === 'darwin') this.watchCaptureSidecar();
         console.log('[ListenService] Service instance created.');
     }
 
@@ -48,12 +50,6 @@ class ListenService {
         }
     }
 
-    initialize() {
-        this.setupIpcHandlers();
-        if (process.platform === 'darwin') this.watchCaptureSidecar();
-        console.log('[ListenService] Initialized and ready.');
-    }
-
     /**
      * The native capture sidecar respawns itself after a crash and retries a
      * dead source on its own; the UI only hears about it when the supervisor
@@ -62,12 +58,13 @@ class ListenService {
      */
     watchCaptureSidecar() {
         const { getCaptureSidecar } = require('./capture/captureSidecar');
+        const { captureFailureReason } = require('./captureFailure');
         const sidecar = getCaptureSidecar();
 
         // Runs at most once per session: `closeSession` empties the STT
         // sessions before its first await, so a second event in the same
         // tick already sees an inactive session; `captureFailing` covers the
-        // rest of the close.
+        // rest of the close, and makes a concurrent Stop click stand aside.
         this.captureFailing = false;
         const failSession = async (error) => {
             if (this.captureFailing || !this.sttService.isSessionActive()) return;
@@ -75,14 +72,17 @@ class ListenService {
             console.error('[ListenService] capture failed, closing session:', error);
             try {
                 await this.closeSession();
+                this.sendToRenderer('session-state-changed', { isActive: false });
+                const { windowPool } = require('../../window/windowManager');
+                const header = windowPool.get('header');
+                if (header && !header.isDestroyed()) {
+                    header.webContents.send('listen:changeSessionResult', { success: false, closed: true, error });
+                }
+            } catch (err) {
+                // Fire-and-forget from a sync listener: never an unhandled rejection.
+                console.error('[ListenService] closing the session after a capture failure threw:', err);
             } finally {
                 this.captureFailing = false;
-            }
-            this.sendToRenderer('session-state-changed', { isActive: false });
-            const { windowPool } = require('../../window/windowManager');
-            const header = windowPool.get('header');
-            if (header && !header.isDestroyed()) {
-                header.webContents.send('listen:changeSessionResult', { success: false, closed: true, error });
             }
         };
 
@@ -104,34 +104,11 @@ class ListenService {
 
         sidecar.on('event', (ev) => {
             if (!ev) return;
-            if (ev.event === 'gave_up') {
-                failSession('Audio capture stopped');
-                return;
+            if (ev.event === 'error') {
+                console.error('[ListenService] capture sidecar error:', ev.code, ev.source || '', ev.message || '');
             }
-            if (ev.event === 'source_failed') {
-                // The supervisor already retried the source for a minute.
-                if (!this.sttService.isMacOSAudioRunning()) return;
-                failSession(ev.source === 'mic' ? 'Microphone capture stopped' : 'System audio capture stopped');
-                return;
-            }
-            if (ev.event !== 'error') return;
-            console.error('[ListenService] capture sidecar error:', ev.code, ev.source || '', ev.message || '');
-            if (ev.code !== 'permission_denied') return;   // device_lost etc.: the binary and the supervisor retry
-            switch (ev.source) {
-                case 'mic':
-                    failSession('Microphone permission denied');
-                    break;
-                case 'screen':
-                case 'system':
-                    failSession('Screen Recording permission denied');
-                    break;
-                case 'snapshot':
-                    // Outside a listen session a refused snapshot is askService's business.
-                    if (this.sttService.isSessionActive()) failSession('Screen Recording permission denied');
-                    break;
-                default:
-                    break;
-            }
+            const reason = captureFailureReason(ev, { audioRunning: this.sttService.isMacOSAudioRunning() });
+            if (reason) failSession(reason);
         });
     }
 
@@ -156,6 +133,13 @@ class ListenService {
         
                 case 'Stop':
                     console.log('[ListenService] changeSession to "Stop"');
+                    if (this.captureFailing) {
+                        // A capture failure is already closing the session and
+                        // will answer the header with closed:true; a second
+                        // close would land the button on 'idle' over the summary.
+                        console.log('[ListenService] Stop during a capture failure: letting the failure close the session');
+                        return;
+                    }
                     await this.closeSession();
                     if (listenWindow && !listenWindow.isDestroyed()) {
                         listenWindow.webContents.send('session-state-changed', { isActive: false });
