@@ -475,6 +475,8 @@ class SttService {
         
         const sttOptions = {
             apiKey: this.modelInfo.apiKey,
+            // The selected STT model; Whisper falls back to whisper-tiny without it.
+            model: this.modelInfo.model,
             language: effectiveLanguage,
         };
 
