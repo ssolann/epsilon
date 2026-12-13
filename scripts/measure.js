@@ -7,7 +7,8 @@
 // (src/features/common/services/perfSampler.js), waits for it to exit, then
 // summarizes RSS, CPU and cold start against scripts/perf/budget.json.
 // --package runs `npm run package` first so the unpacked .app size is measured.
-// --check exits 1 when any budget row fails, for CI.
+// --check exits 1 when any budget row fails, for CI. A failed `cycle` check
+// (--scenarios cycle) always exits 1.
 // Logs go to a file, never a pipe: Epsilon throws EPIPE on a closed stdout.
 
 const { spawn, execSync } = require('node:child_process');
@@ -71,6 +72,7 @@ function runScenario(scenario) {
                 EPSILON_PERF_OUT: sampleFile,
                 EPSILON_PERF_SCENARIO: scenario,
                 EPSILON_PERF_SECONDS: String(seconds),
+                ...(scenario === 'cycle' ? { EPSILON_IDLE_DESTROY_MS: process.env.EPSILON_IDLE_DESTROY_MS || '3000' } : {}),
             },
         });
         const budgetMs = (seconds + 90) * 1000;
@@ -121,6 +123,7 @@ function runScenario(scenario) {
 
     const rows = evaluateBudget(result, budget);
     result.budget = rows;
+    const checks = Object.values(result.raw).flatMap(r => r.checks || []);
 
     fs.mkdirSync(path.dirname(outPath), { recursive: true });
     fs.writeFileSync(outPath, JSON.stringify(result, null, 2));
@@ -132,7 +135,10 @@ function runScenario(scenario) {
     }
     console.log('');
     console.log(formatTable(rows));
+    for (const c of checks) console.log(`${c.ok ? 'PASS' : 'FAIL'}  ${c.name}${c.detail ? `  (${c.detail})` : ''}`);
     console.log(`\n[perf] wrote ${path.relative(root, outPath)}`);
 
+    const failedChecks = checks.some(c => !c.ok);
+    if (failedChecks) process.exit(1);
     if (check && rows.some(r => r.status === 'fail')) process.exit(1);
 })().catch(err => { console.error(err.message || err); process.exit(2); });

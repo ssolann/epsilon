@@ -218,8 +218,10 @@ app.whenReady().then(async () => {
         startScreenShareWatcher();
         // Opt-in sampler for `npm run perf`; a no-op unless EPSILON_PERF_OUT is set.
         require('./features/common/services/perfSampler').start({
+            windowManager: require('./window/windowManager.js'),
             windowPool: require('./window/windowManager.js').windowPool,
             internalBridge: require('./bridge/internalBridge'),
+            shortcutsService,
         });
 
     } catch (err) {

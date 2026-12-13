@@ -54,14 +54,17 @@ class ListenService {
     }
 
     async handleListenRequest(listenButtonText) {
-        const { windowPool } = require('../../window/windowManager');
-        const listenWindow = windowPool.get('listen');
+        const { windowPool, ensureFeatureWindow } = require('../../window/windowManager');
+        let listenWindow = windowPool.get('listen');
         const header = windowPool.get('header');
 
         try {
             switch (listenButtonText) {
                 case 'Listen':
                     console.log('[ListenService] changeSession to "Listen"');
+                    // The listen renderer runs the audio capture, so it has to be
+                    // loaded before initializeSession tells it to start.
+                    listenWindow = await ensureFeatureWindow('listen');
                     internalBridge.emit('window:requestVisibility', { name: 'listen', visible: true });
                     await this.initializeSession();
                     if (listenWindow && !listenWindow.isDestroyed()) {
@@ -80,7 +83,9 @@ class ListenService {
                 case 'Done':
                     console.log('[ListenService] changeSession to "Done"');
                     internalBridge.emit('window:requestVisibility', { name: 'listen', visible: false });
-                    listenWindow.webContents.send('session-state-changed', { isActive: false });
+                    if (listenWindow && !listenWindow.isDestroyed()) {
+                        listenWindow.webContents.send('session-state-changed', { isActive: false });
+                    }
                     break;
         
                 default:

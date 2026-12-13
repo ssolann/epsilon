@@ -1,0 +1,994 @@
+{
+  "label": "lazy-windows-2026-12",
+  "date": "2026-12-13T18:46:40.980Z",
+  "commit": "4746b6a",
+  "branch": "main",
+  "electron": "30.5.1",
+  "platform": "darwin-arm64",
+  "host": {
+    "cpus": "Apple M3 Pro",
+    "cores": 11,
+    "memGB": 18
+  },
+  "bundle": {
+    "appPath": "/Users/solanduressa/Documents/Code/epsilon/dist/mac-arm64/Epsilon.app",
+    "appMB": 288,
+    "nodeModulesMB": 659,
+    "webNodeModulesMB": 353,
+    "webOutMB": 1
+  },
+  "scenarios": {
+    "hidden": {
+      "scenario": "hidden",
+      "coldStartMs": 608,
+      "sampleCount": 10,
+      "durationS": 18,
+      "rssMB": {
+        "avg": 292.4,
+        "peak": 293.1
+      },
+      "cpuPercent": {
+        "avg": 0,
+        "peak": 0
+      },
+      "processes": [
+        {
+          "key": "Browser",
+          "type": "Browser",
+          "rssMB": {
+            "avg": 124.5,
+            "peak": 125.1
+          },
+          "cpuPercent": {
+            "avg": 0,
+            "peak": 0
+          }
+        },
+        {
+          "key": "Tab:header",
+          "type": "Tab",
+          "rssMB": {
+            "avg": 75.8,
+            "peak": 75.8
+          },
+          "cpuPercent": {
+            "avg": 0,
+            "peak": 0
+          }
+        },
+        {
+          "key": "GPU:GPU",
+          "type": "GPU",
+          "rssMB": {
+            "avg": 58.7,
+            "peak": 58.7
+          },
+          "cpuPercent": {
+            "avg": 0,
+            "peak": 0
+          }
+        },
+        {
+          "key": "Utility:Network Service",
+          "type": "Utility",
+          "rssMB": {
+            "avg": 33.5,
+            "peak": 33.5
+          },
+          "cpuPercent": {
+            "avg": 0,
+            "peak": 0
+          }
+        }
+      ]
+    },
+    "visible": {
+      "scenario": "visible",
+      "coldStartMs": 474,
+      "sampleCount": 10,
+      "durationS": 18,
+      "rssMB": {
+        "avg": 360.6,
+        "peak": 361
+      },
+      "cpuPercent": {
+        "avg": 0.1,
+        "peak": 0.2
+      },
+      "processes": [
+        {
+          "key": "Browser",
+          "type": "Browser",
+          "rssMB": {
+            "avg": 147.9,
+            "peak": 148.3
+          },
+          "cpuPercent": {
+            "avg": 0.1,
+            "peak": 0.2
+          }
+        },
+        {
+          "key": "Tab:header",
+          "type": "Tab",
+          "rssMB": {
+            "avg": 89.6,
+            "peak": 89.7
+          },
+          "cpuPercent": {
+            "avg": 0,
+            "peak": 0
+          }
+        },
+        {
+          "key": "GPU:GPU",
+          "type": "GPU",
+          "rssMB": {
+            "avg": 79.2,
+            "peak": 79.3
+          },
+          "cpuPercent": {
+            "avg": 0,
+            "peak": 0
+          }
+        },
+        {
+          "key": "Utility:Network Service",
+          "type": "Utility",
+          "rssMB": {
+            "avg": 43.8,
+            "peak": 43.9
+          },
+          "cpuPercent": {
+            "avg": 0,
+            "peak": 0
+          }
+        }
+      ]
+    }
+  },
+  "raw": {
+    "hidden": {
+      "scenario": "hidden",
+      "startedAt": "2026-12-13T18:46:41.673Z",
+      "electron": "30.5.1",
+      "platform": "darwin-arm64",
+      "firstPaintMs": 608.20475,
+      "windows": [
+        {
+          "name": "header",
+          "visible": false
+        }
+      ],
+      "samples": [
+        {
+          "t": 5613,
+          "processes": [
+            {
+              "pid": 53005,
+              "type": "Browser",
+              "window": null,
+              "name": null,
+              "rssMB": 123.6,
+              "cpu": 0
+            },
+            {
+              "pid": 53006,
+              "type": "GPU",
+              "window": null,
+              "name": "GPU",
+              "rssMB": 58.6,
+              "cpu": 0
+            },
+            {
+              "pid": 53007,
+              "type": "Utility",
+              "window": null,
+              "name": "Network Service",
+              "rssMB": 33.3,
+              "cpu": 0
+            },
+            {
+              "pid": 53008,
+              "type": "Tab",
+              "window": "header",
+              "name": null,
+              "rssMB": 75.5,
+              "cpu": 0
+            }
+          ]
+        },
+        {
+          "t": 7619,
+          "processes": [
+            {
+              "pid": 53005,
+              "type": "Browser",
+              "window": null,
+              "name": null,
+              "rssMB": 123.9,
+              "cpu": 0
+            },
+            {
+              "pid": 53006,
+              "type": "GPU",
+              "window": null,
+              "name": "GPU",
+              "rssMB": 58.6,
+              "cpu": 0
+            },
+            {
+              "pid": 53007,
+              "type": "Utility",
+              "window": null,
+              "name": "Network Service",
+              "rssMB": 33.5,
+              "cpu": 0
+            },
+            {
+              "pid": 53008,
+              "type": "Tab",
+              "window": "header",
+              "name": null,
+              "rssMB": 75.8,
+              "cpu": 0
+            }
+          ]
+        },
+        {
+          "t": 9624,
+          "processes": [
+            {
+              "pid": 53005,
+              "type": "Browser",
+              "window": null,
+              "name": null,
+              "rssMB": 124.1,
+              "cpu": 0
+            },
+            {
+              "pid": 53006,
+              "type": "GPU",
+              "window": null,
+              "name": "GPU",
+              "rssMB": 58.6,
+              "cpu": 0
+            },
+            {
+              "pid": 53007,
+              "type": "Utility",
+              "window": null,
+              "name": "Network Service",
+              "rssMB": 33.5,
+              "cpu": 0
+            },
+            {
+              "pid": 53008,
+              "type": "Tab",
+              "window": "header",
+              "name": null,
+              "rssMB": 75.8,
+              "cpu": 0
+            }
+          ]
+        },
+        {
+          "t": 11627,
+          "processes": [
+            {
+              "pid": 53005,
+              "type": "Browser",
+              "window": null,
+              "name": null,
+              "rssMB": 124.2,
+              "cpu": 0
+            },
+            {
+              "pid": 53006,
+              "type": "GPU",
+              "window": null,
+              "name": "GPU",
+              "rssMB": 58.7,
+              "cpu": 0
+            },
+            {
+              "pid": 53007,
+              "type": "Utility",
+              "window": null,
+              "name": "Network Service",
+              "rssMB": 33.5,
+              "cpu": 0
+            },
+            {
+              "pid": 53008,
+              "type": "Tab",
+              "window": "header",
+              "name": null,
+              "rssMB": 75.8,
+              "cpu": 0
+            }
+          ]
+        },
+        {
+          "t": 13631,
+          "processes": [
+            {
+              "pid": 53005,
+              "type": "Browser",
+              "window": null,
+              "name": null,
+              "rssMB": 124.5,
+              "cpu": 0
+            },
+            {
+              "pid": 53006,
+              "type": "GPU",
+              "window": null,
+              "name": "GPU",
+              "rssMB": 58.7,
+              "cpu": 0
+            },
+            {
+              "pid": 53007,
+              "type": "Utility",
+              "window": null,
+              "name": "Network Service",
+              "rssMB": 33.5,
+              "cpu": 0
+            },
+            {
+              "pid": 53008,
+              "type": "Tab",
+              "window": "header",
+              "name": null,
+              "rssMB": 75.8,
+              "cpu": 0
+            }
+          ]
+        },
+        {
+          "t": 15636,
+          "processes": [
+            {
+              "pid": 53005,
+              "type": "Browser",
+              "window": null,
+              "name": null,
+              "rssMB": 124.7,
+              "cpu": 0
+            },
+            {
+              "pid": 53006,
+              "type": "GPU",
+              "window": null,
+              "name": "GPU",
+              "rssMB": 58.7,
+              "cpu": 0
+            },
+            {
+              "pid": 53007,
+              "type": "Utility",
+              "window": null,
+              "name": "Network Service",
+              "rssMB": 33.5,
+              "cpu": 0
+            },
+            {
+              "pid": 53008,
+              "type": "Tab",
+              "window": "header",
+              "name": null,
+              "rssMB": 75.8,
+              "cpu": 0
+            }
+          ]
+        },
+        {
+          "t": 17641,
+          "processes": [
+            {
+              "pid": 53005,
+              "type": "Browser",
+              "window": null,
+              "name": null,
+              "rssMB": 124.8,
+              "cpu": 0
+            },
+            {
+              "pid": 53006,
+              "type": "GPU",
+              "window": null,
+              "name": "GPU",
+              "rssMB": 58.7,
+              "cpu": 0
+            },
+            {
+              "pid": 53007,
+              "type": "Utility",
+              "window": null,
+              "name": "Network Service",
+              "rssMB": 33.5,
+              "cpu": 0
+            },
+            {
+              "pid": 53008,
+              "type": "Tab",
+              "window": "header",
+              "name": null,
+              "rssMB": 75.8,
+              "cpu": 0
+            }
+          ]
+        },
+        {
+          "t": 19647,
+          "processes": [
+            {
+              "pid": 53005,
+              "type": "Browser",
+              "window": null,
+              "name": null,
+              "rssMB": 125,
+              "cpu": 0
+            },
+            {
+              "pid": 53006,
+              "type": "GPU",
+              "window": null,
+              "name": "GPU",
+              "rssMB": 58.7,
+              "cpu": 0
+            },
+            {
+              "pid": 53007,
+              "type": "Utility",
+              "window": null,
+              "name": "Network Service",
+              "rssMB": 33.5,
+              "cpu": 0
+            },
+            {
+              "pid": 53008,
+              "type": "Tab",
+              "window": "header",
+              "name": null,
+              "rssMB": 75.8,
+              "cpu": 0
+            }
+          ]
+        },
+        {
+          "t": 21651,
+          "processes": [
+            {
+              "pid": 53005,
+              "type": "Browser",
+              "window": null,
+              "name": null,
+              "rssMB": 125.1,
+              "cpu": 0
+            },
+            {
+              "pid": 53006,
+              "type": "GPU",
+              "window": null,
+              "name": "GPU",
+              "rssMB": 58.7,
+              "cpu": 0
+            },
+            {
+              "pid": 53007,
+              "type": "Utility",
+              "window": null,
+              "name": "Network Service",
+              "rssMB": 33.5,
+              "cpu": 0
+            },
+            {
+              "pid": 53008,
+              "type": "Tab",
+              "window": "header",
+              "name": null,
+              "rssMB": 75.8,
+              "cpu": 0
+            }
+          ]
+        },
+        {
+          "t": 23658,
+          "processes": [
+            {
+              "pid": 53005,
+              "type": "Browser",
+              "window": null,
+              "name": null,
+              "rssMB": 125.1,
+              "cpu": 0
+            },
+            {
+              "pid": 53006,
+              "type": "GPU",
+              "window": null,
+              "name": "GPU",
+              "rssMB": 58.7,
+              "cpu": 0
+            },
+            {
+              "pid": 53007,
+              "type": "Utility",
+              "window": null,
+              "name": "Network Service",
+              "rssMB": 33.5,
+              "cpu": 0
+            },
+            {
+              "pid": 53008,
+              "type": "Tab",
+              "window": "header",
+              "name": null,
+              "rssMB": 75.8,
+              "cpu": 0
+            }
+          ]
+        }
+      ]
+    },
+    "visible": {
+      "scenario": "visible",
+      "startedAt": "2026-12-13T18:47:07.321Z",
+      "electron": "30.5.1",
+      "platform": "darwin-arm64",
+      "firstPaintMs": 474.085083,
+      "windows": [
+        {
+          "name": "header",
+          "visible": true
+        }
+      ],
+      "samples": [
+        {
+          "t": 5480,
+          "processes": [
+            {
+              "pid": 53166,
+              "type": "Browser",
+              "window": null,
+              "name": null,
+              "rssMB": 147.6,
+              "cpu": 0
+            },
+            {
+              "pid": 53167,
+              "type": "GPU",
+              "window": null,
+              "name": "GPU",
+              "rssMB": 79.3,
+              "cpu": 0
+            },
+            {
+              "pid": 53168,
+              "type": "Utility",
+              "window": null,
+              "name": "Network Service",
+              "rssMB": 43.3,
+              "cpu": 0
+            },
+            {
+              "pid": 53169,
+              "type": "Tab",
+              "window": "header",
+              "name": null,
+              "rssMB": 89.7,
+              "cpu": 0
+            }
+          ]
+        },
+        {
+          "t": 7486,
+          "processes": [
+            {
+              "pid": 53166,
+              "type": "Browser",
+              "window": null,
+              "name": null,
+              "rssMB": 147.7,
+              "cpu": 0.1
+            },
+            {
+              "pid": 53167,
+              "type": "GPU",
+              "window": null,
+              "name": "GPU",
+              "rssMB": 79.3,
+              "cpu": 0
+            },
+            {
+              "pid": 53168,
+              "type": "Utility",
+              "window": null,
+              "name": "Network Service",
+              "rssMB": 43.9,
+              "cpu": 0
+            },
+            {
+              "pid": 53169,
+              "type": "Tab",
+              "window": "header",
+              "name": null,
+              "rssMB": 89.6,
+              "cpu": 0
+            }
+          ]
+        },
+        {
+          "t": 9484,
+          "processes": [
+            {
+              "pid": 53166,
+              "type": "Browser",
+              "window": null,
+              "name": null,
+              "rssMB": 147.7,
+              "cpu": 0
+            },
+            {
+              "pid": 53167,
+              "type": "GPU",
+              "window": null,
+              "name": "GPU",
+              "rssMB": 79.3,
+              "cpu": 0
+            },
+            {
+              "pid": 53168,
+              "type": "Utility",
+              "window": null,
+              "name": "Network Service",
+              "rssMB": 43.9,
+              "cpu": 0
+            },
+            {
+              "pid": 53169,
+              "type": "Tab",
+              "window": "header",
+              "name": null,
+              "rssMB": 89.6,
+              "cpu": 0
+            }
+          ]
+        },
+        {
+          "t": 11491,
+          "processes": [
+            {
+              "pid": 53166,
+              "type": "Browser",
+              "window": null,
+              "name": null,
+              "rssMB": 147.8,
+              "cpu": 0
+            },
+            {
+              "pid": 53167,
+              "type": "GPU",
+              "window": null,
+              "name": "GPU",
+              "rssMB": 79.2,
+              "cpu": 0
+            },
+            {
+              "pid": 53168,
+              "type": "Utility",
+              "window": null,
+              "name": "Network Service",
+              "rssMB": 43.9,
+              "cpu": 0
+            },
+            {
+              "pid": 53169,
+              "type": "Tab",
+              "window": "header",
+              "name": null,
+              "rssMB": 89.6,
+              "cpu": 0
+            }
+          ]
+        },
+        {
+          "t": 13496,
+          "processes": [
+            {
+              "pid": 53166,
+              "type": "Browser",
+              "window": null,
+              "name": null,
+              "rssMB": 147.8,
+              "cpu": 0
+            },
+            {
+              "pid": 53167,
+              "type": "GPU",
+              "window": null,
+              "name": "GPU",
+              "rssMB": 79.2,
+              "cpu": 0
+            },
+            {
+              "pid": 53168,
+              "type": "Utility",
+              "window": null,
+              "name": "Network Service",
+              "rssMB": 43.9,
+              "cpu": 0
+            },
+            {
+              "pid": 53169,
+              "type": "Tab",
+              "window": "header",
+              "name": null,
+              "rssMB": 89.6,
+              "cpu": 0
+            }
+          ]
+        },
+        {
+          "t": 15495,
+          "processes": [
+            {
+              "pid": 53166,
+              "type": "Browser",
+              "window": null,
+              "name": null,
+              "rssMB": 147.8,
+              "cpu": 0
+            },
+            {
+              "pid": 53167,
+              "type": "GPU",
+              "window": null,
+              "name": "GPU",
+              "rssMB": 79.2,
+              "cpu": 0
+            },
+            {
+              "pid": 53168,
+              "type": "Utility",
+              "window": null,
+              "name": "Network Service",
+              "rssMB": 43.9,
+              "cpu": 0
+            },
+            {
+              "pid": 53169,
+              "type": "Tab",
+              "window": "header",
+              "name": null,
+              "rssMB": 89.6,
+              "cpu": 0
+            }
+          ]
+        },
+        {
+          "t": 17501,
+          "processes": [
+            {
+              "pid": 53166,
+              "type": "Browser",
+              "window": null,
+              "name": null,
+              "rssMB": 148.2,
+              "cpu": 0.1
+            },
+            {
+              "pid": 53167,
+              "type": "GPU",
+              "window": null,
+              "name": "GPU",
+              "rssMB": 79.2,
+              "cpu": 0
+            },
+            {
+              "pid": 53168,
+              "type": "Utility",
+              "window": null,
+              "name": "Network Service",
+              "rssMB": 43.9,
+              "cpu": 0
+            },
+            {
+              "pid": 53169,
+              "type": "Tab",
+              "window": "header",
+              "name": null,
+              "rssMB": 89.6,
+              "cpu": 0
+            }
+          ]
+        },
+        {
+          "t": 19506,
+          "processes": [
+            {
+              "pid": 53166,
+              "type": "Browser",
+              "window": null,
+              "name": null,
+              "rssMB": 148.2,
+              "cpu": 0.1
+            },
+            {
+              "pid": 53167,
+              "type": "GPU",
+              "window": null,
+              "name": "GPU",
+              "rssMB": 79.2,
+              "cpu": 0
+            },
+            {
+              "pid": 53168,
+              "type": "Utility",
+              "window": null,
+              "name": "Network Service",
+              "rssMB": 43.9,
+              "cpu": 0
+            },
+            {
+              "pid": 53169,
+              "type": "Tab",
+              "window": "header",
+              "name": null,
+              "rssMB": 89.6,
+              "cpu": 0
+            }
+          ]
+        },
+        {
+          "t": 21507,
+          "processes": [
+            {
+              "pid": 53166,
+              "type": "Browser",
+              "window": null,
+              "name": null,
+              "rssMB": 148.3,
+              "cpu": 0.2
+            },
+            {
+              "pid": 53167,
+              "type": "GPU",
+              "window": null,
+              "name": "GPU",
+              "rssMB": 79.2,
+              "cpu": 0
+            },
+            {
+              "pid": 53168,
+              "type": "Utility",
+              "window": null,
+              "name": "Network Service",
+              "rssMB": 43.9,
+              "cpu": 0
+            },
+            {
+              "pid": 53169,
+              "type": "Tab",
+              "window": "header",
+              "name": null,
+              "rssMB": 89.6,
+              "cpu": 0
+            }
+          ]
+        },
+        {
+          "t": 23513,
+          "processes": [
+            {
+              "pid": 53166,
+              "type": "Browser",
+              "window": null,
+              "name": null,
+              "rssMB": 148.3,
+              "cpu": 0
+            },
+            {
+              "pid": 53167,
+              "type": "GPU",
+              "window": null,
+              "name": "GPU",
+              "rssMB": 79.2,
+              "cpu": 0
+            },
+            {
+              "pid": 53168,
+              "type": "Utility",
+              "window": null,
+              "name": "Network Service",
+              "rssMB": 43.9,
+              "cpu": 0
+            },
+            {
+              "pid": 53169,
+              "type": "Tab",
+              "window": "header",
+              "name": null,
+              "rssMB": 89.6,
+              "cpu": 0
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "budget": [
+    {
+      "metric": "hidden.rssMB",
+      "value": 293.1,
+      "limit": 320,
+      "unit": "MB",
+      "status": "pass"
+    },
+    {
+      "metric": "hidden.cpuPercent",
+      "value": 0,
+      "limit": 1,
+      "unit": "%",
+      "status": "pass"
+    },
+    {
+      "metric": "hidden.coldStartMs",
+      "value": 608,
+      "limit": 1500,
+      "unit": "ms",
+      "status": "pass"
+    },
+    {
+      "metric": "visible.rssMB",
+      "value": 361,
+      "limit": 450,
+      "unit": "MB",
+      "status": "pass"
+    },
+    {
+      "metric": "visible.cpuPercent",
+      "value": 0.1,
+      "limit": 2,
+      "unit": "%",
+      "status": "pass"
+    },
+    {
+      "metric": "visible.coldStartMs",
+      "value": 474,
+      "limit": 1500,
+      "unit": "ms",
+      "status": "pass"
+    },
+    {
+      "metric": "meeting.rssMB",
+      "value": null,
+      "limit": 650,
+      "unit": "MB",
+      "status": "n/a"
+    },
+    {
+      "metric": "meeting.cpuPercent",
+      "value": null,
+      "limit": 10,
+      "unit": "%",
+      "status": "n/a"
+    },
+    {
+      "metric": "meeting.coldStartMs",
+      "value": null,
+      "limit": 1500,
+      "unit": "ms",
+      "status": "n/a"
+    },
+    {
+      "metric": "bundle.appMB",
+      "value": 288,
+      "limit": 300,
+      "unit": "MB",
+      "status": "pass"
+    }
+  ]
+}

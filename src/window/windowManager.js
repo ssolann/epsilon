@@ -61,10 +61,10 @@ let isQuitting = false;
 app.on('before-quit', () => { isQuitting = true; });
 
 /** Show the Preferences window and, when given, navigate it to a page id. */
-const openPreferences = (page) => {
-    const win = windowPool.get('preferences');
-    if (!win || win.isDestroyed()) {
-        console.warn('[WindowManager] openPreferences: window does not exist yet.');
+const openPreferences = async (page) => {
+    const win = await ensureFeatureWindow('preferences');
+    if (!win) {
+        console.warn('[WindowManager] openPreferences: window could not be created.');
         return { success: false, error: 'Preferences window is not available' };
     }
     if (page) win.webContents.send('preferences:navigate', page);
@@ -292,10 +292,15 @@ function changeAllWindowsVisibility(windowPool, targetVisibility) {
  */
 async function handleWindowVisibilityRequest(windowPool, layoutManager, movementManager, name, shouldBeVisible) {
     console.log(`[WindowManager] Request: set '${name}' visibility to ${shouldBeVisible}`);
-    const win = windowPool.get(name);
+    let win = windowPool.get(name);
 
-    if (!win || win.isDestroyed()) {
-        console.warn(`[WindowManager] Window '${name}' not found or destroyed.`);
+    if (shouldBeVisible) {
+        win = await ensureFeatureWindow(name);
+        if (!win) {
+            console.warn(`[WindowManager] Window '${name}' could not be created.`);
+            return;
+        }
+    } else if (!win || win.isDestroyed()) {
         return;
     }
 
@@ -330,6 +335,7 @@ async function handleWindowVisibilityRequest(windowPool, layoutManager, movement
             if (process.platform === 'darwin') win.setAlwaysOnTop(false, 'screen-saver');
             else win.setAlwaysOnTop(false);
             win.hide();
+            scheduleIdleDestroy(name);
         }
         return;
     }
@@ -342,6 +348,7 @@ async function handleWindowVisibilityRequest(windowPool, layoutManager, movement
         } else {
             if (shortcutsService.capturing) shortcutsService.endCapture();
             win.hide();
+            scheduleIdleDestroy(name);
             restoreOverlayAfterPreferences();
         }
         return;
@@ -392,6 +399,7 @@ async function handleWindowVisibilityRequest(windowPool, layoutManager, movement
 
             movementManager.fade(win, { to: 0, onComplete: () => win.hide() });
             movementManager.animateWindowPosition(win, targetPos);
+            scheduleIdleDestroy(name);
             
             // 다른 창들도 새 레이아웃으로 애니메이션
             const otherWindowsLayout = { ...targetLayout };
@@ -580,12 +588,83 @@ function createFeatureWindows(header, namesToCreate) {
 }
 
 function destroyFeatureWindows() {
-    const featureWindows = ['listen','ask','preferences'];
+    const featureWindows = ['listen','ask','preferences','palette'];
     featureWindows.forEach(name=>{
+        cancelIdleDestroy(name);
         const win = windowPool.get(name);
         if (win && !win.isDestroyed()) win.destroy();
         windowPool.delete(name);
     });
+}
+
+/* ────────────────[ FEATURE WINDOW LIFECYCLE ]───────────────
+ * Feature windows (listen, preferences, palette) are created the first time
+ * they are shown and destroyed a while after they are hidden. Each renderer
+ * costs ~80 MB whether or not it is on screen (docs/perf/README.md), and most
+ * of the day none of them is. The delay keeps a quick reopen instant.
+ */
+const IDLE_DESTROY_MS = Number(process.env.EPSILON_IDLE_DESTROY_MS) || 30 * 1000;
+const idleDestroyTimers = new Map();
+const pendingLoads = new Map();
+
+function cancelIdleDestroy(name) {
+    const timer = idleDestroyTimers.get(name);
+    if (timer) {
+        clearTimeout(timer);
+        idleDestroyTimers.delete(name);
+    }
+}
+
+/** Destroy `name` once it has been hidden for IDLE_DESTROY_MS, unless it is busy. */
+function scheduleIdleDestroy(name) {
+    cancelIdleDestroy(name);
+    idleDestroyTimers.set(name, setTimeout(() => {
+        idleDestroyTimers.delete(name);
+        const win = windowPool.get(name);
+        if (!win || win.isDestroyed() || win.isVisible()) return;
+        if (name === 'listen') {
+            // The listen renderer owns audio capture; a hidden-but-live session keeps it.
+            const listenService = require('../features/listen/listenService');
+            if (listenService.isSessionActive()) return;
+        }
+        console.log(`[WindowManager] '${name}' hidden for ${IDLE_DESTROY_MS / 1000}s, releasing its renderer`);
+        win.destroy();
+        if (windowPool.get(name) === win) windowPool.delete(name);
+    }, IDLE_DESTROY_MS));
+}
+
+/**
+ * The window for `name`, created if needed, resolved once its page has loaded
+ * so a message sent to it right after is not lost. Resolves null before the
+ * header exists.
+ * @returns {Promise<BrowserWindow|null>}
+ */
+function ensureFeatureWindow(name) {
+    cancelIdleDestroy(name);
+    const existing = windowPool.get(name);
+    if (existing && !existing.isDestroyed()) {
+        return pendingLoads.get(name) || Promise.resolve(existing);
+    }
+    windowPool.delete(name);
+    const header = windowPool.get('header');
+    if (!header || header.isDestroyed()) return Promise.resolve(null);
+
+    createFeatureWindows(header, name);
+    const win = windowPool.get(name);
+    if (!win) return Promise.resolve(null);
+
+    const loaded = new Promise(resolve => {
+        win.webContents.once('did-finish-load', () => {
+            pendingLoads.delete(name);
+            resolve(win);
+        });
+    });
+    pendingLoads.set(name, loaded);
+    win.on('closed', () => {
+        pendingLoads.delete(name);
+        if (windowPool.get(name) === win) windowPool.delete(name);
+    });
+    return loaded;
 }
 
 
@@ -685,9 +764,7 @@ function createWindows() {
     setupIpcHandlers(windowPool, layoutManager);
     setupWindowController(windowPool, layoutManager, movementManager);
 
-    if (currentHeaderState === 'main') {
-        createFeatureWindows(header, ['listen', 'preferences', 'palette']);
-    }
+    // Feature windows are created on first show; see ensureFeatureWindow.
 
     header.setContentProtection(isContentProtectionOn);
     header.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
@@ -751,9 +828,7 @@ const handleHeaderStateChanged = (state) => {
     console.log(`[WindowManager] Header state changed to: ${state}`);
     currentHeaderState = state;
 
-    if (state === 'main') {
-        createFeatureWindows(windowPool.get('header'));
-    } else {         // 'apikey' | 'permission'
+    if (state !== 'main') {         // 'apikey' | 'permission'
         destroyFeatureWindows();
     }
     internalBridge.emit('reregister-shortcuts');
@@ -762,6 +837,7 @@ const handleHeaderStateChanged = (state) => {
 
 module.exports = {
     createWindows,
+    ensureFeatureWindow,
     windowPool,
     toggleContentProtection,
     setContentProtection,

@@ -270,14 +270,16 @@ class ShortcutsService {
         return paletteItems(this.keybinds || this.getDefaultKeybinds());
     }
 
-    togglePalette() {
-        const palette = this.windowPool?.get('palette');
-        if (!palette || palette.isDestroyed()) {
-            console.warn('[Shortcuts] togglePalette: palette window does not exist yet.');
+    async togglePalette() {
+        const existing = this.windowPool?.get('palette');
+        if (existing && !existing.isDestroyed() && existing.isVisible()) {
+            internalBridge.emit('window:requestVisibility', { name: 'palette', visible: false });
             return;
         }
-        if (palette.isVisible()) {
-            internalBridge.emit('window:requestVisibility', { name: 'palette', visible: false });
+        const { ensureFeatureWindow } = require('../../window/windowManager');
+        const palette = await ensureFeatureWindow('palette');
+        if (!palette) {
+            console.warn('[Shortcuts] togglePalette: palette window could not be created.');
             return;
         }
         palette.webContents.send('palette:load', this.getPaletteItems());
