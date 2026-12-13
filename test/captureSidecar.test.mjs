@@ -380,4 +380,116 @@ describe('captureSidecar', () => {
         expect(h.children).toHaveLength(1);
         expect(vi.getTimerCount()).toBe(0);
     });
+
+    describe('dead-source retry', () => {
+        const startedCommands = (h) => h.child().commands().filter(c => c.cmd === 'start');
+
+        it('re-sends start for a wanted source the binary reports as not running, after 1 s', async () => {
+            const h = harness();
+            await h.sidecar.start(['system', 'mic']);
+            h.child().emitEvent({ event: 'ready' });
+            h.child().emitEvent({ event: 'state', system: false, mic: true });
+            vi.advanceTimersByTime(999);
+            expect(startedCommands(h)).toHaveLength(1);
+            vi.advanceTimersByTime(1);
+            expect(h.child().commands().at(-1)).toEqual({ cmd: 'start', sources: ['system'] });
+            // One timer per dead report, not one per state event.
+            h.child().emitEvent({ event: 'state', system: false, mic: true });
+            h.child().emitEvent({ event: 'state', system: false, mic: true });
+            vi.advanceTimersByTime(1000);
+            expect(startedCommands(h)).toHaveLength(3);
+        });
+
+        it('does not retry while the binary is not running or when the source is not wanted', async () => {
+            const h = harness();
+            await h.sidecar.start(['system']);
+            // No ready yet: running is false.
+            h.child().emitEvent({ event: 'state', system: false, mic: false });
+            vi.advanceTimersByTime(1000);
+            expect(startedCommands(h)).toHaveLength(1);
+            h.child().emitEvent({ event: 'ready' });
+            // mic is reported dead but was never wanted.
+            h.child().emitEvent({ event: 'state', system: true, mic: false });
+            vi.advanceTimersByTime(1000);
+            expect(startedCommands(h)).toHaveLength(1);
+        });
+
+        it('gives up on a source after 5 retries in a minute: the sixth emits source_failed and sends nothing', async () => {
+            const h = harness();
+            const events = [];
+            h.sidecar.on('event', e => events.push(e));
+            await h.sidecar.start(['system']);
+            h.child().emitEvent({ event: 'ready' });
+            // This runs past the 6 s pong timeout, so answer the pings.
+            const reportDead = () => {
+                h.child().emitEvent({ event: 'pong' });
+                h.child().emitEvent({ event: 'state', system: false, mic: false });
+                vi.advanceTimersByTime(1000);
+            };
+            for (let i = 0; i < 5; i++) {
+                reportDead();
+                expect(startedCommands(h)).toHaveLength(2 + i);
+            }
+            expect(events).toEqual([]);
+            reportDead();
+            expect(startedCommands(h)).toHaveLength(6);
+            expect(events).toEqual([{ event: 'source_failed', source: 'system' }]);
+            // Reported once: a later dead report neither retries nor re-emits.
+            reportDead();
+            expect(startedCommands(h)).toHaveLength(6);
+            expect(events).toHaveLength(1);
+            // A user start gets a fresh budget.
+            h.sidecar.start(['system']);
+            reportDead();
+            expect(h.children).toHaveLength(1);
+            expect(startedCommands(h)).toHaveLength(8);
+            expect(startedCommands(h).at(-1)).toEqual({ cmd: 'start', sources: ['system'] });
+        });
+
+        it('stop before the timer fires cancels the retry', async () => {
+            const h = harness();
+            await h.sidecar.start(['system']);
+            h.child().emitEvent({ event: 'ready' });
+            h.child().emitEvent({ event: 'state', system: false, mic: false });
+            h.sidecar.stop(['system']);
+            expect(h.child().commands().at(-1)).toEqual({ cmd: 'stop', sources: ['system'] });
+            vi.advanceTimersByTime(1000);
+            expect(startedCommands(h)).toHaveLength(1);
+            expect(h.child().commands().at(-1)).toEqual({ cmd: 'stop', sources: ['system'] });
+        });
+
+        it('stop of one source keeps the retry for the other', async () => {
+            const h = harness();
+            await h.sidecar.start(['system', 'mic']);
+            h.child().emitEvent({ event: 'ready' });
+            h.child().emitEvent({ event: 'state', system: false, mic: false });
+            h.sidecar.stop(['mic']);
+            vi.advanceTimersByTime(1000);
+            expect(h.child().commands().at(-1)).toEqual({ cmd: 'start', sources: ['system'] });
+        });
+
+        it('shutdown with a retry pending leaves no timers', async () => {
+            const h = harness();
+            await h.sidecar.start(['system']);
+            h.child().emitEvent({ event: 'ready' });
+            h.child().emitEvent({ event: 'state', system: false, mic: false });
+            h.sidecar.shutdown();
+            expect(vi.getTimerCount()).toBe(0);
+            vi.advanceTimersByTime(1000);
+            expect(startedCommands(h)).toHaveLength(1);
+        });
+
+        it('a crash with a retry pending clears it, and the respawn resends every wanted source', async () => {
+            const h = harness();
+            await h.sidecar.start(['system', 'mic']);
+            h.child().emitEvent({ event: 'ready' });
+            h.child().emitEvent({ event: 'state', system: false, mic: true });
+            h.child().crash();
+            vi.advanceTimersByTime(500);
+            expect(h.children).toHaveLength(2);
+            expect(h.child().commands()).toEqual([{ cmd: 'start', sources: ['system', 'mic'] }]);
+            vi.advanceTimersByTime(1000);
+            expect(startedCommands(h)).toHaveLength(1);
+        });
+    });
 });

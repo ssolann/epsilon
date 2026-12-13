@@ -14,6 +14,8 @@ const PONG_TIMEOUT_MS = 6000;
 const SNAPSHOT_TIMEOUT_MS = 3000;
 const BACKOFF_MS = [500, 1000, 2000];
 const MAX_RESPAWNS_PER_MINUTE = 5;
+const SOURCE_RETRY_DELAY_MS = 1000;
+const MAX_SOURCE_RETRIES_PER_MINUTE = 5;
 
 function resolveBinaryPath() {
     let app = null;
@@ -45,6 +47,9 @@ function createCaptureSidecar(opts = {}) {
     let pongTimer = null;
     let respawnTimer = null;
     let respawnTimes = [];           // timestamps of recent respawns
+    let sourceRetryTimer = null;     // pending re-start of sources the binary reported dead
+    let sourceRetryTimes = new Map(); // source -> timestamps of recent retries
+    let failedSources = new Set();   // sources that hit the retry limit; reset by a user start/stop
     let state = { running: false, reconnecting: false, system: false, mic: false };
     let shuttingDown = false;
 
@@ -77,6 +82,40 @@ function createCaptureSidecar(opts = {}) {
                 }, PONG_TIMEOUT_MS);
             }
         }, PING_INTERVAL_MS);
+    };
+
+    const clearSourceRetry = () => {
+        if (sourceRetryTimer) { clearTimeout(sourceRetryTimer); sourceRetryTimer = null; }
+    };
+
+    // Sources the user wants that the binary reports as not running: the user
+    // clicked Stop on the screen-recording indicator, the captured display was
+    // unplugged, the mic device vanished. The binary does not retry on its own.
+    const deadWantedSources = () => [...wanted].filter(s => state[s] === false && !failedSources.has(s));
+
+    const scheduleSourceRetry = () => {
+        if (sourceRetryTimer || !state.running) return;
+        if (deadWantedSources().length === 0) return;
+        sourceRetryTimer = setTimeout(() => {
+            sourceRetryTimer = null;
+            const now = Date.now();
+            const retry = [];
+            for (const s of deadWantedSources()) {
+                const times = (sourceRetryTimes.get(s) || []).filter(t => now - t < 60 * 1000);
+                if (times.length >= MAX_SOURCE_RETRIES_PER_MINUTE) {
+                    failedSources.add(s);
+                    log('gave up on source', s, ': more than', MAX_SOURCE_RETRIES_PER_MINUTE, 'retries in a minute');
+                    emitter.emit('event', { event: 'source_failed', source: s });
+                    continue;
+                }
+                times.push(now);
+                sourceRetryTimes.set(s, times);
+                retry.push(s);
+            }
+            if (retry.length === 0) return;
+            log('retrying dead sources', retry.join(','));
+            send({ cmd: 'start', sources: retry });
+        }, SOURCE_RETRY_DELAY_MS);
     };
 
     const failPending = (reason) => {
@@ -114,6 +153,7 @@ function createCaptureSidecar(opts = {}) {
         }
         if (ev.event === 'state') {
             setState({ system: Boolean(ev.system), mic: Boolean(ev.mic) });
+            scheduleSourceRetry();
             return;
         }
         emitter.emit('event', ev);
@@ -146,6 +186,7 @@ function createCaptureSidecar(opts = {}) {
         if (c !== child) return;
         log('exited', code, signal);
         stopHeartbeat();
+        clearSourceRetry();
         child = null;
         parser = null;
         failPending('capture sidecar exited');
@@ -194,7 +235,11 @@ function createCaptureSidecar(opts = {}) {
     emitter.start = (sources) => {
         shuttingDown = false;
         respawnTimes = [];   // a user-initiated start gets fresh backoff
-        for (const s of sources) wanted.add(s);
+        for (const s of sources) {
+            wanted.add(s);
+            failedSources.delete(s);      // and a fresh source-retry budget
+            sourceRetryTimes.delete(s);
+        }
         const wasRunning = Boolean(child);
         ensureRunning();
         // A fresh launch already sent every wanted source.
@@ -202,7 +247,16 @@ function createCaptureSidecar(opts = {}) {
     };
 
     emitter.stop = (sources) => {
-        for (const s of sources) wanted.delete(s);
+        for (const s of sources) {
+            wanted.delete(s);
+            failedSources.delete(s);
+            sourceRetryTimes.delete(s);
+        }
+        if (sourceRetryTimer) {
+            // Re-arm only for the sources that are still wanted and still dead.
+            clearSourceRetry();
+            scheduleSourceRetry();
+        }
         if (wanted.size === 0 && respawnTimer) {
             // Nothing left to restart for: drop the pending respawn.
             clearTimeout(respawnTimer);
@@ -233,6 +287,7 @@ function createCaptureSidecar(opts = {}) {
     emitter.shutdown = () => {
         shuttingDown = true;
         if (respawnTimer) { clearTimeout(respawnTimer); respawnTimer = null; }
+        clearSourceRetry();
         stopHeartbeat();
         const sources = [...wanted];
         wanted.clear();

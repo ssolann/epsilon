@@ -1,5 +1,4 @@
 const { BrowserWindow } = require('electron');
-const { spawn } = require('child_process');
 const { createSTT } = require('../../common/ai/factory');
 const modelStateService = require('../../common/services/modelStateService');
 const { toBuffer } = require('../../common/utils/pcm');
@@ -52,8 +51,8 @@ class SttService {
         this.myCompletionTimer = null;
         this.theirCompletionTimer = null;
         
-        // System audio capture
-        this.systemAudioProc = null;
+        // macOS capture sidecar routing (null while not attached)
+        this.detachSidecar = null;
 
         // Keep-alive / renewal timers
         this.keepAliveInterval = null;
@@ -78,17 +77,6 @@ class SttService {
         
         if (listenWindow && !listenWindow.isDestroyed()) {
             listenWindow.webContents.send(channel, data);
-        }
-    }
-
-    async handleSendSystemAudioContent(data, mimeType) {
-        try {
-            await this.sendSystemAudioContent(data, mimeType);
-            this.sendToRenderer('system-audio-data', { data });
-            return { success: true };
-        } catch (error) {
-            console.error('Error sending system audio:', error);
-            return { success: false, error: error.message };
         }
     }
 
@@ -599,137 +587,52 @@ class SttService {
         await this.theirSttSession.sendRealtimeInput(buildAudioPayload(modelInfo.provider, data, mimeType));
     }
 
-    killExistingSystemAudioDump() {
-        return new Promise(resolve => {
-            console.log('Checking for existing SystemAudioDump processes...');
-
-            const killProc = spawn('pkill', ['-f', 'SystemAudioDump'], {
-                stdio: 'ignore',
-            });
-
-            killProc.on('close', code => {
-                if (code === 0) {
-                    console.log('Killed existing SystemAudioDump processes');
-                } else {
-                    console.log('No existing SystemAudioDump processes found');
-                }
-                resolve();
-            });
-
-            killProc.on('error', err => {
-                console.log('Error checking for existing processes (this is normal):', err.message);
-                resolve();
-            });
-
-            setTimeout(() => {
-                killProc.kill();
-                resolve();
-            }, 2000);
-        });
-    }
-
+    /**
+     * macOS: system audio and mic come from the native sidecar (native/capture),
+     * already as PCM16 mono 24 kHz, so they go straight to the two sessions.
+     */
     async startMacOSAudioCapture() {
         if (process.platform !== 'darwin' || !this.theirSttSession) return false;
-
-        await this.killExistingSystemAudioDump();
-        console.log('Starting macOS audio capture for "Them"...');
-
-        const { app } = require('electron');
-        const path = require('path');
-        const systemAudioPath = app.isPackaged
-            ? path.join(process.resourcesPath, 'app.asar.unpacked', 'src', 'ui', 'assets', 'SystemAudioDump')
-            : path.join(app.getAppPath(), 'src', 'ui', 'assets', 'SystemAudioDump');
-
-        console.log('SystemAudioDump path:', systemAudioPath);
-
-        this.systemAudioProc = spawn(systemAudioPath, [], {
-            stdio: ['ignore', 'pipe', 'pipe'],
-        });
-
-        if (!this.systemAudioProc.pid) {
-            console.error('Failed to start SystemAudioDump');
-            return false;
-        }
-
-        console.log('SystemAudioDump started with PID:', this.systemAudioProc.pid);
-
-        const CHUNK_DURATION = 0.1;
-        const SAMPLE_RATE = 24000;
-        const BYTES_PER_SAMPLE = 2;
-        const CHANNELS = 2;
-        const CHUNK_SIZE = SAMPLE_RATE * BYTES_PER_SAMPLE * CHANNELS * CHUNK_DURATION;
-
-        let audioBuffer = Buffer.alloc(0);
-
-        // const provider = await this.getAiProvider();
-        // const isGemini = provider === 'gemini';
+        if (this.detachSidecar) return true;
 
         let modelInfo = this.modelInfo;
         if (!modelInfo) {
             console.warn('[SttService] modelInfo not found, fetching on-the-fly as a fallback...');
             modelInfo = await modelStateService.getCurrentModelInfo('stt');
         }
-        if (!modelInfo) {
-            throw new Error('STT model info could not be retrieved.');
-        }
+        if (!modelInfo) throw new Error('STT model info could not be retrieved.');
+        const provider = modelInfo.provider;
 
-        this.systemAudioProc.stdout.on('data', async data => {
-            audioBuffer = Buffer.concat([audioBuffer, data]);
-
-            while (audioBuffer.length >= CHUNK_SIZE) {
-                const chunk = audioBuffer.slice(0, CHUNK_SIZE);
-                audioBuffer = audioBuffer.slice(CHUNK_SIZE);
-
-                const monoChunk = CHANNELS === 2 ? this.convertStereoToMono(chunk) : chunk;
-
-                // Raw bytes to the renderer (AEC echo reference); it arrives there as a Uint8Array.
-                this.sendToRenderer('system-audio-data', { data: monoChunk });
-
-                if (this.theirSttSession) {
-                    try {
-                        await this.theirSttSession.sendRealtimeInput(buildAudioPayload(modelInfo.provider, monoChunk, PCM_MIME_TYPE));
-                    } catch (err) {
-                        console.error('Error sending system audio:', err.message);
-                    }
-                }
-            }
+        const { getCaptureSidecar } = require('../capture/captureSidecar');
+        const { attachSidecar } = require('../capture/sidecarRouting');
+        const sidecar = getCaptureSidecar();
+        this.detachSidecar = attachSidecar(sidecar, {
+            getProvider: () => provider,
+            getMySession: () => this.mySttSession,
+            getTheirSession: () => this.theirSttSession,
+            buildAudioPayload,
+            mimeType: PCM_MIME_TYPE,
+            onError: (label, err) => console.error(`[SttService] ${label} audio send failed:`, err.message),
         });
-
-        this.systemAudioProc.stderr.on('data', data => {
-            console.error('SystemAudioDump stderr:', data.toString());
-        });
-
-        this.systemAudioProc.on('close', code => {
-            console.log('SystemAudioDump process closed with code:', code);
-            this.systemAudioProc = null;
-        });
-
-        this.systemAudioProc.on('error', err => {
-            console.error('SystemAudioDump process error:', err);
-            this.systemAudioProc = null;
-        });
-
+        await sidecar.start(['system', 'mic']);
+        console.log('[SttService] capture sidecar started: system + mic');
         return true;
     }
 
-    convertStereoToMono(stereoBuffer) {
-        const samples = stereoBuffer.length / 4;
-        const monoBuffer = Buffer.alloc(samples * 2);
-
-        for (let i = 0; i < samples; i++) {
-            const leftSample = stereoBuffer.readInt16LE(i * 4);
-            monoBuffer.writeInt16LE(leftSample, i * 2);
-        }
-
-        return monoBuffer;
+    isMacOSAudioRunning() {
+        return Boolean(this.detachSidecar);
     }
 
     stopMacOSAudioCapture() {
-        if (this.systemAudioProc) {
-            console.log('Stopping SystemAudioDump...');
-            this.systemAudioProc.kill('SIGTERM');
-            this.systemAudioProc = null;
+        if (!this.detachSidecar) return;
+        this.detachSidecar();
+        this.detachSidecar = null;
+        try {
+            require('../capture/captureSidecar').getCaptureSidecar().stop(['system', 'mic']);
+        } catch (err) {
+            console.warn('[SttService] capture sidecar stop failed:', err.message);
         }
+        console.log('[SttService] capture sidecar stopped');
     }
 
     isSessionActive() {
