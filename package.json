@@ -21,7 +21,8 @@
         "watch:renderer": "node build.js --watch",
         "test": "vitest run",
         "test:watch": "vitest",
-        "perf": "node scripts/measure.js"
+        "perf": "node scripts/measure.js",
+        "capture:smoke": "node scripts/capture-smoke.js"
     },
     "keywords": [
         "epsilon",

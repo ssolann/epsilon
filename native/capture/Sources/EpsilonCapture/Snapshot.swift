@@ -31,7 +31,7 @@ enum Snapshot {
                 let config = SCStreamConfiguration()
                 // Clamp before any arithmetic: an absurd height would trap in
                 // Int(Double) and upscaling past the display is pointless.
-                let maxHeight = max(Int(CGDisplayPixelsHigh(display.displayID)), 1)
+                let maxHeight = max(Int(CGDisplayCopyDisplayMode(display.displayID)?.pixelHeight ?? 4320), 1)
                 let targetHeight = min(max(height, 1), maxHeight)
                 let scale = Double(targetHeight) / Double(max(display.height, 1))
                 config.width = max(Int(Double(display.width) * scale), 1)
