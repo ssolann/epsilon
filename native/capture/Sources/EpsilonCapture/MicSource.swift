@@ -12,6 +12,9 @@ final class MicSource {
     private let resampler = Resampler(type: .micAudio)
     private var observer: NSObjectProtocol?
     private(set) var isRunning = false
+    /// Called on `commandQueue` after a restart fails and the mic is gone, so
+    /// the supervisor's state stays truthful.
+    var stateChanged: (() -> Void)?
 
     func start() throws {
         if isRunning { return }
@@ -67,6 +70,7 @@ final class MicSource {
             try start()
         } catch {
             Output.shared.error("device_lost", source: "mic", message: "\(error)")
+            stateChanged?()
         }
     }
 

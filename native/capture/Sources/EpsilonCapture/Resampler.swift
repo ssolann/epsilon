@@ -33,6 +33,9 @@ final class Resampler {
                 log("resampler: no converter from \(buffer.format)")
                 return
             }
+            // Average the channels rather than keep channel 0, so hard-panned
+            // stereo (common in system audio) is not half lost.
+            converter?.downmix = true
         }
         guard let converter else { return }
 
