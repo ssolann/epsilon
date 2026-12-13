@@ -303,7 +303,10 @@ class ListenService {
             if (this.sttService.isMacOSAudioRunning?.()) {
                 return { success: false, error: 'already_running' };
             }
-            await this.startMacOSAudioCapture();
+            const started = await this.startMacOSAudioCapture();
+            if (started === false) {
+                return { success: false, error: 'capture sidecar failed to start' };
+            }
             return { success: true, error: null };
         },
         'macOS audio capture started.',

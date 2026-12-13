@@ -70,4 +70,35 @@ describe('attachSidecar', () => {
         expect(s.theirSession.sendRealtimeInput).not.toHaveBeenCalled();
         expect(s.mySession.sendRealtimeInput).not.toHaveBeenCalled();
     });
+
+    it('asks for the provider on every frame, so a switch changes the payload', async () => {
+        const sidecar = new EventEmitter();
+        const session = { sendRealtimeInput: vi.fn(async () => {}) };
+        let provider = 'deepgram';
+        const getProvider = vi.fn(() => provider);
+        attachSidecar(sidecar, {
+            getProvider,
+            getMySession: () => session,
+            getTheirSession: () => session,
+            buildAudioPayload: (p, chunk, mime) => ({ p, mime }),
+            mimeType: 'audio/pcm;rate=24000',
+        });
+        sidecar.emit('system-audio', Buffer.alloc(4800));
+        provider = 'gemini';
+        sidecar.emit('mic-audio', Buffer.alloc(4800));
+        await flush();
+        expect(getProvider).toHaveBeenCalledTimes(2);
+        expect(session.sendRealtimeInput.mock.calls.map(c => c[0].p)).toEqual(['deepgram', 'gemini']);
+    });
+
+    it('reports a synchronous throw from sendRealtimeInput through onError', async () => {
+        const s = setup();
+        s.mySession.sendRealtimeInput.mockImplementationOnce(() => { throw new Error('not open'); });
+        expect(() => s.sidecar.emit('mic-audio', Buffer.alloc(4800))).not.toThrow();
+        await flush();
+        expect(s.onError).toHaveBeenCalledWith('my', expect.objectContaining({ message: 'not open' }));
+        s.sidecar.emit('mic-audio', Buffer.alloc(4800));
+        await flush();
+        expect(s.mySession.sendRealtimeInput).toHaveBeenCalledTimes(2);
+    });
 });

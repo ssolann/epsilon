@@ -5,6 +5,7 @@ const { toBuffer } = require('../../common/utils/pcm');
 
 const COMPLETION_DEBOUNCE_MS = 2000;
 const PCM_MIME_TYPE = 'audio/pcm;rate=24000';
+const SIDECAR_ERROR_LOG_INTERVAL_MS = 5000;
 
 /**
  * Shape raw PCM for a provider. Audio arrives from the renderer as bytes
@@ -606,15 +607,28 @@ class SttService {
         const { getCaptureSidecar } = require('../capture/captureSidecar');
         const { attachSidecar } = require('../capture/sidecarRouting');
         const sidecar = getCaptureSidecar();
+        const lastErrorLogAt = new Map(); // label -> time; a dead socket fails on every frame
         this.detachSidecar = attachSidecar(sidecar, {
-            getProvider: () => provider,
+            // Read per frame: renewSessions refreshes modelInfo and the user may switch provider.
+            getProvider: () => (this.modelInfo?.provider || provider),
             getMySession: () => this.mySttSession,
             getTheirSession: () => this.theirSttSession,
             buildAudioPayload,
             mimeType: PCM_MIME_TYPE,
-            onError: (label, err) => console.error(`[SttService] ${label} audio send failed:`, err.message),
+            onError: (label, err) => {
+                const now = Date.now();
+                if (now - (lastErrorLogAt.get(label) || 0) < SIDECAR_ERROR_LOG_INTERVAL_MS) return;
+                lastErrorLogAt.set(label, now);
+                console.error(`[SttService] ${label} audio send failed:`, err.message);
+            },
         });
         await sidecar.start(['system', 'mic']);
+        const ok = await sidecar.waitForReady();
+        if (!ok) {
+            this.stopMacOSAudioCapture();
+            console.error('[SttService] capture sidecar did not become ready');
+            return false;
+        }
         console.log('[SttService] capture sidecar started: system + mic');
         return true;
     }

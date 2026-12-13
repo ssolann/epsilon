@@ -491,5 +491,97 @@ describe('captureSidecar', () => {
             vi.advanceTimersByTime(1000);
             expect(startedCommands(h)).toHaveLength(1);
         });
+
+        it('does not retry a source after a permission denial until a user start', async () => {
+            const h = harness();
+            await h.sidecar.start(['mic']);
+            h.child().emitEvent({ event: 'ready' });
+            h.child().emitEvent({ event: 'error', code: 'permission_denied', source: 'mic' });
+            h.child().emitEvent({ event: 'state', system: false, mic: false });
+            vi.advanceTimersByTime(1000);
+            expect(startedCommands(h)).toHaveLength(1);
+            h.sidecar.start(['mic']);
+            expect(startedCommands(h)).toHaveLength(2);
+            h.child().emitEvent({ event: 'state', system: false, mic: false });
+            vi.advanceTimersByTime(1000);
+            expect(startedCommands(h)).toHaveLength(3);
+            expect(startedCommands(h).at(-1)).toEqual({ cmd: 'start', sources: ['mic'] });
+        });
+
+        it('a given-up source becomes eligible again 60 s later', async () => {
+            const h = harness();
+            const events = [];
+            h.sidecar.on('event', e => events.push(e));
+            await h.sidecar.start(['system']);
+            h.child().emitEvent({ event: 'ready' });
+            const reportDead = () => {
+                h.child().emitEvent({ event: 'pong' });
+                h.child().emitEvent({ event: 'state', system: false, mic: false });
+                vi.advanceTimersByTime(1000);
+            };
+            for (let i = 0; i < 6; i++) reportDead();
+            expect(startedCommands(h)).toHaveLength(6);
+            expect(events).toEqual([{ event: 'source_failed', source: 'system' }]);
+            // Still in the cooldown: a dead report is ignored.
+            for (let i = 0; i < 58; i++) { h.child().emitEvent({ event: 'pong' }); vi.advanceTimersByTime(1000); }
+            reportDead();
+            expect(startedCommands(h)).toHaveLength(6);
+            // Past it: the next report retries, with a fresh budget.
+            h.child().emitEvent({ event: 'pong' });
+            vi.advanceTimersByTime(1000);
+            reportDead();
+            expect(startedCommands(h)).toHaveLength(7);
+            expect(events).toHaveLength(1);
+        });
+
+        it("the binary's state reply to shutdown's stop does not arm a retry", async () => {
+            const h = harness({ deferTerm: true });
+            await h.sidecar.start(['system', 'mic']);
+            h.child().emitEvent({ event: 'ready' });
+            h.sidecar.shutdown();
+            h.child().emitEvent({ event: 'state', system: false, mic: false });
+            vi.advanceTimersByTime(1000);
+            expect(startedCommands(h)).toHaveLength(1);
+            expect(vi.getTimerCount()).toBe(0);
+        });
+    });
+
+    describe('waitForReady', () => {
+        it('resolves true on ready', async () => {
+            const h = harness();
+            await h.sidecar.start(['system']);
+            const p = h.sidecar.waitForReady();
+            h.child().emitEvent({ event: 'ready' });
+            expect(await p).toBe(true);
+        });
+
+        it('resolves true at once when already running', async () => {
+            const h = harness();
+            await h.sidecar.start(['system']);
+            h.child().emitEvent({ event: 'ready' });
+            const timers = vi.getTimerCount();
+            expect(await h.sidecar.waitForReady()).toBe(true);
+            expect(vi.getTimerCount()).toBe(timers);
+        });
+
+        it('resolves false when the supervisor gives up', async () => {
+            const h = harness();
+            await h.sidecar.start(['system']);
+            const p = h.sidecar.waitForReady();
+            for (let i = 0; i < 5; i++) { h.child().crash(); vi.advanceTimersByTime(2000); }
+            h.child().crash();
+            expect(await p).toBe(false);
+            expect(vi.getTimerCount()).toBe(0);
+        });
+
+        it('resolves false on timeout and leaves no timer', async () => {
+            const h = harness();
+            const p = h.sidecar.waitForReady(100);
+            vi.advanceTimersByTime(100);
+            expect(await p).toBe(false);
+            expect(vi.getTimerCount()).toBe(0);
+            expect(h.sidecar.listenerCount('state')).toBe(0);
+            expect(h.sidecar.listenerCount('event')).toBe(0);
+        });
     });
 });

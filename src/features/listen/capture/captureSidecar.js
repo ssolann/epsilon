@@ -16,6 +16,8 @@ const BACKOFF_MS = [500, 1000, 2000];
 const MAX_RESPAWNS_PER_MINUTE = 5;
 const SOURCE_RETRY_DELAY_MS = 1000;
 const MAX_SOURCE_RETRIES_PER_MINUTE = 5;
+const SOURCE_FAILED_COOLDOWN_MS = 60 * 1000;
+const READY_TIMEOUT_MS = 5000;
 
 function resolveBinaryPath() {
     let app = null;
@@ -49,7 +51,8 @@ function createCaptureSidecar(opts = {}) {
     let respawnTimes = [];           // timestamps of recent respawns
     let sourceRetryTimer = null;     // pending re-start of sources the binary reported dead
     let sourceRetryTimes = new Map(); // source -> timestamps of recent retries
-    let failedSources = new Set();   // sources that hit the retry limit; reset by a user start/stop
+    let failedSources = new Map();   // source -> time it hit the retry limit; eligible again after the cooldown
+    let lastErrorCode = new Map();   // source -> code of the binary's last error event for it
     let state = { running: false, reconnecting: false, system: false, mic: false };
     let shuttingDown = false;
 
@@ -88,13 +91,34 @@ function createCaptureSidecar(opts = {}) {
         if (sourceRetryTimer) { clearTimeout(sourceRetryTimer); sourceRetryTimer = null; }
     };
 
+    // A source is left alone after a permission denial (only the user can fix
+    // that) and for a cooldown after it hit the retry limit (an unplugged
+    // display may come back later, and the next state report picks it up).
+    const retryBlocked = (s, now) => {
+        if (lastErrorCode.get(s) === 'permission_denied') return true;
+        if (!failedSources.has(s)) return false;
+        if (now - failedSources.get(s) < SOURCE_FAILED_COOLDOWN_MS) return true;
+        failedSources.delete(s);
+        sourceRetryTimes.delete(s);
+        return false;
+    };
+
+    const forgetSourceRetry = (s) => {
+        failedSources.delete(s);
+        sourceRetryTimes.delete(s);
+        lastErrorCode.delete(s);
+    };
+
     // Sources the user wants that the binary reports as not running: the user
     // clicked Stop on the screen-recording indicator, the captured display was
     // unplugged, the mic device vanished. The binary does not retry on its own.
-    const deadWantedSources = () => [...wanted].filter(s => state[s] === false && !failedSources.has(s));
+    const deadWantedSources = () => {
+        const now = Date.now();
+        return [...wanted].filter(s => state[s] === false && !retryBlocked(s, now));
+    };
 
     const scheduleSourceRetry = () => {
-        if (sourceRetryTimer || !state.running) return;
+        if (sourceRetryTimer || !state.running || shuttingDown) return;
         if (deadWantedSources().length === 0) return;
         sourceRetryTimer = setTimeout(() => {
             sourceRetryTimer = null;
@@ -103,7 +127,7 @@ function createCaptureSidecar(opts = {}) {
             for (const s of deadWantedSources()) {
                 const times = (sourceRetryTimes.get(s) || []).filter(t => now - t < 60 * 1000);
                 if (times.length >= MAX_SOURCE_RETRIES_PER_MINUTE) {
-                    failedSources.add(s);
+                    failedSources.set(s, now);
                     log('gave up on source', s, ': more than', MAX_SOURCE_RETRIES_PER_MINUTE, 'retries in a minute');
                     emitter.emit('event', { event: 'source_failed', source: s });
                     continue;
@@ -156,6 +180,7 @@ function createCaptureSidecar(opts = {}) {
             scheduleSourceRetry();
             return;
         }
+        if (ev.event === 'error' && ev.source) lastErrorCode.set(ev.source, ev.code);
         emitter.emit('event', ev);
     };
 
@@ -237,8 +262,7 @@ function createCaptureSidecar(opts = {}) {
         respawnTimes = [];   // a user-initiated start gets fresh backoff
         for (const s of sources) {
             wanted.add(s);
-            failedSources.delete(s);      // and a fresh source-retry budget
-            sourceRetryTimes.delete(s);
+            forgetSourceRetry(s);         // and a fresh source-retry budget
         }
         const wasRunning = Boolean(child);
         ensureRunning();
@@ -249,8 +273,7 @@ function createCaptureSidecar(opts = {}) {
     emitter.stop = (sources) => {
         for (const s of sources) {
             wanted.delete(s);
-            failedSources.delete(s);
-            sourceRetryTimes.delete(s);
+            forgetSourceRetry(s);
         }
         if (sourceRetryTimer) {
             // Re-arm only for the sources that are still wanted and still dead.
@@ -283,6 +306,24 @@ function createCaptureSidecar(opts = {}) {
     });
 
     emitter.ping = () => send({ cmd: 'ping' });
+
+    // True once the binary has said 'ready'; false when the supervisor gave up
+    // on respawning or the wait timed out. Never leaves a timer or listener.
+    emitter.waitForReady = (timeoutMs = READY_TIMEOUT_MS) => new Promise((resolve) => {
+        if (state.running) { resolve(true); return; }
+        let timer = null;
+        const finish = (ok) => {
+            clearTimeout(timer);
+            emitter.off('state', onState);
+            emitter.off('event', onEvt);
+            resolve(ok);
+        };
+        const onState = (s) => { if (s.running) finish(true); };
+        const onEvt = (ev) => { if (ev && ev.event === 'gave_up') finish(false); };
+        emitter.on('state', onState);
+        emitter.on('event', onEvt);
+        timer = setTimeout(() => finish(false), timeoutMs);
+    });
 
     emitter.shutdown = () => {
         shuttingDown = true;
