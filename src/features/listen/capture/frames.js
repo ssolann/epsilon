@@ -29,7 +29,8 @@ function encodeFrame(type, payload) {
  * frame with { type, payload } plus `id` for SNAPSHOT and `event` for EVENT.
  * A header with an unknown type or a length over MAX_FRAME_BYTES means the
  * stream is desynced: 'desync' fires once and nothing further is parsed until
- * reset().
+ * reset(). reset() drops everything buffered, including frames not yet
+ * emitted from the current push().
  * The emitted `payload` is a view into the parser's buffer; a consumer that
  * keeps it past the handler must copy it (Buffer.from(payload)).
  */
