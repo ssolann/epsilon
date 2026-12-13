@@ -19,7 +19,8 @@
         "build:all": "npm run build:renderer && npm run build:web",
         "watch:renderer": "node build.js --watch",
         "test": "vitest run",
-        "test:watch": "vitest"
+        "test:watch": "vitest",
+        "perf": "node scripts/measure.js"
     },
     "keywords": [
         "epsilon",

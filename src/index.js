@@ -216,6 +216,11 @@ app.whenReady().then(async () => {
         
         createWindows();
         startScreenShareWatcher();
+        // Opt-in sampler for `npm run perf`; a no-op unless EPSILON_PERF_OUT is set.
+        require('./features/common/services/perfSampler').start({
+            windowPool: require('./window/windowManager.js').windowPool,
+            internalBridge: require('./bridge/internalBridge'),
+        });
 
     } catch (err) {
         console.error('>>> [index.js] Database initialization failed - some features may not work', err);

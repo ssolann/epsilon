@@ -1,0 +1,10 @@
+{
+  "note": "Set against docs/perf/baseline-2026-12.json. Peak RSS is judged per scenario, CPU is the average over the run. The Chromium floor on macOS (main + GPU + one renderer + network service) measured ~285 MB hidden, so the hidden and visible limits assume only the extra renderers go away, not Electron. bundleMB is the unpacked arm64 .app from `electron-builder --dir`, 224 MB of which is the Electron framework.",
+  "coldStartMs": 1500,
+  "bundleMB": 300,
+  "scenarios": {
+    "hidden":  { "rssMB": 320, "cpuPercent": 1 },
+    "visible": { "rssMB": 450, "cpuPercent": 2 },
+    "meeting": { "rssMB": 650, "cpuPercent": 10 }
+  }
+}
