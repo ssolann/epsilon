@@ -401,54 +401,17 @@ async function startCapture(screenshotIntervalSeconds = 5, imageQuality = 'mediu
 
     try {
         if (isMacOS) {
-
+            // All macOS capture (system audio, mic, screenshots) runs in the native
+            // sidecar owned by the main process. This renderer only shows the transcript.
             const sessionActive = await window.api.listenCapture.isSessionActive();
             if (!sessionActive) {
                 throw new Error('STT sessions not initialized - please wait for initialization to complete');
             }
-
-            // On macOS, use SystemAudioDump for audio and getDisplayMedia for screen
-            console.log('Starting macOS capture with SystemAudioDump...');
-
-            // Start macOS audio capture
             const audioResult = await window.api.listenCapture.startMacosSystemAudio();
-            if (!audioResult.success) {
-                console.warn('[listenCapture] macOS audio start failed:', audioResult.error);
-
-                // 이미 실행 중 → stop 후 재시도
-                if (audioResult.error === 'already_running') {
-                    await window.api.listenCapture.stopMacosSystemAudio();
-                    await new Promise(r => setTimeout(r, 500));
-                    const retry = await window.api.listenCapture.startMacosSystemAudio();
-                    if (!retry.success) {
-                        throw new Error('Retry failed: ' + retry.error);
-                    }
-                } else {
-                    throw new Error('Failed to start macOS audio capture: ' + audioResult.error);
-                }
+            if (!audioResult.success && audioResult.error !== 'already_running') {
+                throw new Error('Failed to start macOS capture: ' + audioResult.error);
             }
-
-            try {
-                micMediaStream = await navigator.mediaDevices.getUserMedia({
-                    audio: {
-                        sampleRate: SAMPLE_RATE,
-                        channelCount: 1,
-                        echoCancellation: true,
-                        noiseSuppression: true,
-                        autoGainControl: true,
-                    },
-                    video: false,
-                });
-
-                console.log('macOS microphone capture started');
-                const { context, processor } = await setupMicProcessing(micMediaStream);
-                audioContext = context;
-                audioProcessor = processor;
-            } catch (micErr) {
-                console.warn('Failed to get microphone on macOS:', micErr);
-            }
-
-            console.log('macOS screen capture started - audio handled by SystemAudioDump');
+            console.log('macOS capture running in the native sidecar');
         } else if (isLinux) {
 
             const sessionActive = await window.api.listenCapture.isSessionActive();
