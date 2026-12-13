@@ -50,7 +50,89 @@ class ListenService {
 
     initialize() {
         this.setupIpcHandlers();
+        if (process.platform === 'darwin') this.watchCaptureSidecar();
         console.log('[ListenService] Initialized and ready.');
+    }
+
+    /**
+     * The native capture sidecar respawns itself after a crash and retries a
+     * dead source on its own; the UI only hears about it when the supervisor
+     * gives up or when macOS refused a permission. Reconnects and recoverable
+     * device errors are logged only: `update-status` has no renderer listener.
+     */
+    watchCaptureSidecar() {
+        const { getCaptureSidecar } = require('./capture/captureSidecar');
+        const sidecar = getCaptureSidecar();
+
+        // Runs at most once per session: `closeSession` empties the STT
+        // sessions before its first await, so a second event in the same
+        // tick already sees an inactive session; `captureFailing` covers the
+        // rest of the close.
+        this.captureFailing = false;
+        const failSession = async (error) => {
+            if (this.captureFailing || !this.sttService.isSessionActive()) return;
+            this.captureFailing = true;
+            console.error('[ListenService] capture failed, closing session:', error);
+            try {
+                await this.closeSession();
+            } finally {
+                this.captureFailing = false;
+            }
+            this.sendToRenderer('session-state-changed', { isActive: false });
+            const { windowPool } = require('../../window/windowManager');
+            const header = windowPool.get('header');
+            if (header && !header.isDestroyed()) {
+                header.webContents.send('listen:changeSessionResult', { success: false, error });
+            }
+        };
+
+        // A `running: false, reconnecting: false` state also arrives on a
+        // normal stop, so the session is never failed from here; the
+        // supervisor says `gave_up` explicitly.
+        let wasReconnecting = false;
+        sidecar.on('state', (state) => {
+            if (state.reconnecting) {
+                if (!wasReconnecting) console.warn('[ListenService] capture sidecar restarting');
+                wasReconnecting = true;
+            } else if (state.running && wasReconnecting) {
+                wasReconnecting = false;
+                console.log('[ListenService] capture sidecar back after a restart');
+            } else if (!state.running) {
+                wasReconnecting = false;
+            }
+        });
+
+        sidecar.on('event', (ev) => {
+            if (!ev) return;
+            if (ev.event === 'gave_up') {
+                failSession('Audio capture stopped');
+                return;
+            }
+            if (ev.event === 'source_failed') {
+                // The supervisor already retried the source for a minute.
+                if (!this.sttService.isMacOSAudioRunning()) return;
+                failSession(ev.source === 'mic' ? 'Microphone capture stopped' : 'System audio capture stopped');
+                return;
+            }
+            if (ev.event !== 'error') return;
+            console.error('[ListenService] capture sidecar error:', ev.code, ev.source || '', ev.message || '');
+            if (ev.code !== 'permission_denied') return;   // device_lost etc.: the binary and the supervisor retry
+            switch (ev.source) {
+                case 'mic':
+                    failSession('Microphone permission denied');
+                    break;
+                case 'screen':
+                case 'system':
+                    failSession('Screen Recording permission denied');
+                    break;
+                case 'snapshot':
+                    // Outside a listen session a refused snapshot is askService's business.
+                    if (this.sttService.isSessionActive()) failSession('Screen Recording permission denied');
+                    break;
+                default:
+                    break;
+            }
+        });
     }
 
     async handleListenRequest(listenButtonText) {

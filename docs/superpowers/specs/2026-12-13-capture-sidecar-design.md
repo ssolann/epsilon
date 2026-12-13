@@ -133,10 +133,16 @@ One module-level instance, an `EventEmitter`:
   `stopMacOSAudioCapture` unsubscribes and calls `stop`. Deleted:
   `killExistingSystemAudioDump`, the `SystemAudioDump` spawn, stereo to mono
   conversion, and the `system-audio-data` echo feed to the renderer on macOS.
-- `listenService`: on a sidecar `state` with `reconnecting: true`, sends
-  `update-status` 'Reconnecting audio…' to the listen window; on an `error`
-  event with `permission_denied` it closes the session and answers the header
-  with `listen:changeSessionResult { success: false, error }`.
+- `listenService`: a `gave_up` event (the supervisor stopped respawning), a
+  `source_failed` event while macOS audio is running (the supervisor stopped
+  retrying that source), and an `error` event with `permission_denied` for
+  `mic`, `system`, `screen`, or `snapshot` during a listen session all close
+  the session and answer the header with
+  `listen:changeSessionResult { success: false, error }`, at most once per
+  session. A `state` with `reconnecting: true` and an `error` with
+  `device_lost` are logged only: the sidecar and the supervisor retry on their
+  own, and `update-status` has no renderer listener, so no transient status is
+  shown.
 - `askService.captureScreenshot` on macOS: `captureSidecar.snapshot({ displayId,
   height: 384, quality: 80 })` where `displayId` is the display nearest the
   header window; returns the same `{ success, base64, width, height }` shape.
