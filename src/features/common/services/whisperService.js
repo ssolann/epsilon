@@ -439,15 +439,20 @@ class WhisperService extends EventEmitter {
             if (existing.starting) return existing.starting;
         }
 
-        const serverPath = await this.getServerPath();
-        if (!serverPath) throw new Error('whisper-server binary not available');
-
-        const modelPath = await this.getModelPath(modelId);
-        const port = await this.getFreePort();
-        const entry = { proc: null, port, ready: false, starting: null, modelId };
+        // Reserve the slot before the first await: the "my" and "their" sessions
+        // ask for the same model back to back, and a slot taken only after the
+        // lookups let the second call start a second server the map never saw.
+        const entry = { proc: null, port: null, ready: false, starting: null, modelId };
         this.servers.set(modelId, entry);
 
         entry.starting = (async () => {
+            const serverPath = await this.getServerPath();
+            if (!serverPath) throw new Error('whisper-server binary not available');
+
+            const modelPath = await this.getModelPath(modelId);
+            const port = await this.getFreePort();
+            entry.port = port;
+
             const args = [
                 '-m', modelPath,
                 '--host', '127.0.0.1',
@@ -488,7 +493,7 @@ class WhisperService extends EventEmitter {
             }
             throw new Error('whisper-server did not become ready in time');
         })().catch(err => {
-            this.servers.delete(modelId);
+            if (this.servers.get(modelId) === entry) this.servers.delete(modelId);
             if (entry.proc && entry.proc.exitCode === null) entry.proc.kill('SIGTERM');
             throw err;
         });
@@ -534,6 +539,7 @@ class WhisperService extends EventEmitter {
     }
 
     stopServers() {
+        if (this.servers.size === 0) return;
         for (const [modelId, entry] of this.servers) {
             if (entry.proc && entry.proc.exitCode === null) {
                 console.log(`[WhisperService] Stopping whisper-server for ${modelId}`);
@@ -1117,5 +1123,9 @@ WhisperService.prototype.verifyInstallation = async function() {
 
 // Export singleton instance
 const whisperService = new WhisperService();
+// Last resort for exits that skip the app's shutdown (signals, crashes in
+// before-quit): kill() is synchronous, so it is safe here.
+process.once('exit', () => { try { whisperService.stopServers(); } catch (_) { /* exiting */ } });
+
 module.exports = whisperService;
 module.exports.WhisperService = WhisperService;
