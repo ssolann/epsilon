@@ -12,6 +12,8 @@ const FRAME = Object.freeze({
     EVENT: 0x10,
 });
 
+const KNOWN_TYPES = new Set(Object.values(FRAME));
+
 const HEADER_BYTES = 5;
 const MAX_FRAME_BYTES = 16 * 1024 * 1024;
 
@@ -25,8 +27,11 @@ function encodeFrame(type, payload) {
 /**
  * Streaming parser. push() any number of bytes; 'frame' fires per complete
  * frame with { type, payload } plus `id` for SNAPSHOT and `event` for EVENT.
- * A header whose length exceeds MAX_FRAME_BYTES means the stream is desynced:
- * 'desync' fires once and nothing further is parsed until reset().
+ * A header with an unknown type or a length over MAX_FRAME_BYTES means the
+ * stream is desynced: 'desync' fires once and nothing further is parsed until
+ * reset().
+ * The emitted `payload` is a view into the parser's buffer; a consumer that
+ * keeps it past the handler must copy it (Buffer.from(payload)).
  */
 class FrameParser extends EventEmitter {
     constructor() {
@@ -45,7 +50,7 @@ class FrameParser extends EventEmitter {
         while (this.buffer.length >= HEADER_BYTES) {
             const type = this.buffer[0];
             const length = this.buffer.readUInt32BE(1);
-            if (length > MAX_FRAME_BYTES) {
+            if (!KNOWN_TYPES.has(type) || length > MAX_FRAME_BYTES) {
                 this.dead = true;
                 this.emit('desync', { type, length });
                 return;
@@ -59,12 +64,15 @@ class FrameParser extends EventEmitter {
 }
 
 function decode(type, payload) {
-    if (type === FRAME.SNAPSHOT && payload.length >= 4) {
+    if (type === FRAME.SNAPSHOT) {
+        if (payload.length < 4) return { type, id: null, payload };
         return { type, id: payload.readUInt32BE(0), payload: payload.subarray(4) };
     }
     if (type === FRAME.EVENT) {
-        let event = null;
-        try { event = JSON.parse(payload.toString('utf8')); } catch (_) { event = { event: 'unparseable', raw: payload.toString('utf8') }; }
+        const raw = payload.toString('utf8');
+        let event;
+        try { event = JSON.parse(raw); } catch (_) { event = null; }
+        if (event === null || typeof event !== 'object' || Array.isArray(event)) event = { event: 'unparseable', raw };
         return { type, payload, event };
     }
     return { type, payload };

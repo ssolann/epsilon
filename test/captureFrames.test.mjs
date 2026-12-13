@@ -72,4 +72,65 @@ describe('FrameParser', () => {
         p.push(encodeFrame(FRAME.EVENT, Buffer.from('{}')));
         expect(errors).toHaveLength(1);
     });
+
+    it('emits a frame with an empty payload for length 0', () => {
+        const p = new FrameParser();
+        const frames = collect(p);
+        p.push(encodeFrame(FRAME.SYSTEM_AUDIO, Buffer.alloc(0)));
+        expect(frames).toHaveLength(1);
+        expect(frames[0].payload.length).toBe(0);
+    });
+
+    it('emits desync on an unknown type byte', () => {
+        const p = new FrameParser();
+        const errors = [];
+        p.on('desync', e => errors.push(e));
+        p.push(Buffer.from([0x7f, 0, 0, 0, 0]));
+        expect(errors).toEqual([{ type: 0x7f, length: 0 }]);
+    });
+
+    it('keeps a SNAPSHOT shorter than 4 bytes visible with id null', () => {
+        const p = new FrameParser();
+        const frames = collect(p);
+        p.push(encodeFrame(FRAME.SNAPSHOT, Buffer.from([1, 2])));
+        expect(frames).toHaveLength(1);
+        expect(frames[0].id).toBeNull();
+    });
+
+    it('normalises invalid-JSON EVENT to unparseable', () => {
+        const p = new FrameParser();
+        const frames = collect(p);
+        p.push(encodeFrame(FRAME.EVENT, Buffer.from('not json')));
+        expect(frames[0].event.event).toBe('unparseable');
+    });
+
+    it('normalises non-object JSON EVENT to unparseable', () => {
+        for (const text of ['42', 'null', '"s"', '[1]']) {
+            const p = new FrameParser();
+            const frames = collect(p);
+            p.push(encodeFrame(FRAME.EVENT, Buffer.from(text)));
+            expect(frames[0].event).toEqual({ event: 'unparseable', raw: text });
+        }
+    });
+
+    it('resumes parsing after reset() following a desync', () => {
+        const p = new FrameParser();
+        const frames = collect(p);
+        p.on('desync', () => {});
+        p.push(Buffer.from([0x7f, 0, 0, 0, 0]));
+        p.reset();
+        p.push(encodeFrame(FRAME.EVENT, Buffer.from('{}')));
+        expect(frames).toHaveLength(1);
+    });
+
+    it('accepts a length of exactly MAX_FRAME_BYTES', () => {
+        const p = new FrameParser();
+        const frames = collect(p);
+        const header = Buffer.from([FRAME.SYSTEM_AUDIO, 0, 0, 0, 0]);
+        header.writeUInt32BE(MAX_FRAME_BYTES, 1);
+        p.push(header);
+        p.push(Buffer.alloc(MAX_FRAME_BYTES));
+        expect(frames).toHaveLength(1);
+        expect(frames[0].payload.length).toBe(MAX_FRAME_BYTES);
+    });
 });
