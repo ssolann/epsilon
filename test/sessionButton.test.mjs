@@ -19,6 +19,8 @@ describe('audio session button', () => {
 
     it('stays put on failure so a session that failed to stop still reads as active', () => {
         expect(afterResult('active', false)).toBe('active');
+        expect(afterResult('active', false, true)).toBe('ended');
+        expect(afterResult('idle', false, true)).toBe('ended');
         expect(afterResult('idle', false)).toBe('idle');
         expect(afterResult('ended', false)).toBe('ended');
     });

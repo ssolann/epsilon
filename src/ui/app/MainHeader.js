@@ -380,8 +380,8 @@ export class MainHeader extends LitElement {
             if (state.isLoading || state.isStreaming) this.sending = false;
         };
         this._onProtection = (event, enabled) => { this.protection = Boolean(enabled); };
-        this._onSessionResult = (event, { success }) => {
-            this.audioStatus = afterResult(this.audioStatus, success);
+        this._onSessionResult = (event, { success, closed }) => {
+            this.audioStatus = afterResult(this.audioStatus, success, Boolean(closed));
             this.audioPending = false;
         };
         this._onShortcuts = (event, keybinds) => { this.shortcuts = keybinds || {}; };

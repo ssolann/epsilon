@@ -82,7 +82,7 @@ class ListenService {
             const { windowPool } = require('../../window/windowManager');
             const header = windowPool.get('header');
             if (header && !header.isDestroyed()) {
-                header.webContents.send('listen:changeSessionResult', { success: false, error });
+                header.webContents.send('listen:changeSessionResult', { success: false, closed: true, error });
             }
         };
 

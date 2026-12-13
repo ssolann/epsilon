@@ -31,9 +31,12 @@ function commandFor(status) {
 
 /**
  * Status after the service answers. A failure leaves the status as it was:
- * a session that failed to stop is still running.
+ * a session that failed to stop is still running. `closed` is the service
+ * saying it shut the session itself (capture died), so the button moves to
+ * 'ended' whatever it showed before.
  */
-function afterResult(status, success) {
+function afterResult(status, success, closed = false) {
+    if (closed) return 'ended';
     if (!success) return COMMAND[status] ? status : 'idle';
     return NEXT[status] || 'idle';
 }
