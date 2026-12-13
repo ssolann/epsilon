@@ -203,6 +203,12 @@ function createCaptureSidecar(opts = {}) {
 
     emitter.stop = (sources) => {
         for (const s of sources) wanted.delete(s);
+        if (wanted.size === 0 && respawnTimer) {
+            // Nothing left to restart for: drop the pending respawn.
+            clearTimeout(respawnTimer);
+            respawnTimer = null;
+            setState({ reconnecting: false });
+        }
         send({ cmd: 'stop', sources: [...sources] });
     };
 

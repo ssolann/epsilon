@@ -167,6 +167,20 @@ describe('captureSidecar', () => {
         expect(h.child().commands()[0]).toEqual({ cmd: 'start', sources: ['system'] });
     });
 
+    it('stopping every source during backoff cancels the pending respawn', async () => {
+        const h = harness();
+        const states = [];
+        h.sidecar.on('state', s => states.push(s));
+        await h.sidecar.start(['system']);
+        h.child().crash();
+        expect(states.at(-1)).toMatchObject({ reconnecting: true });
+        h.sidecar.stop(['system']);
+        expect(states.at(-1)).toMatchObject({ reconnecting: false });
+        vi.advanceTimersByTime(5000);
+        expect(h.children).toHaveLength(1);
+        expect(vi.getTimerCount()).toBe(0);
+    });
+
     it('does not respawn after stopping every source', async () => {
         const h = harness();
         await h.sidecar.start(['system']);
