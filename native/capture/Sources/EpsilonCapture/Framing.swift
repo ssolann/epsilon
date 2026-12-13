@@ -77,15 +77,18 @@ final class Output {
         write(.event, data)
     }
 
-    func error(_ code: String, source: String? = nil, message: String) {
+    /// `id` is the request id for an error that answers one command (a snapshot),
+    /// so the supervisor can fail that request at once instead of timing it out.
+    func error(_ code: String, source: String? = nil, id: UInt32? = nil, message: String) {
         var fields: [String: Any] = ["event": "error", "code": code, "message": message]
         if let source { fields["source"] = source }
+        if let id { fields["id"] = id }
         event(fields)
     }
 
-    func error(_ err: Error, source: String?) {
-        if let c = err as? CaptureError { error(c.code, source: source, message: c.description) }
-        else { error(source == "mic" ? "device_lost" : "sck_failed", source: source, message: "\(err)") }
+    func error(_ err: Error, source: String?, id: UInt32? = nil) {
+        if let c = err as? CaptureError { error(c.code, source: source, id: id, message: c.description) }
+        else { error(source == "mic" ? "device_lost" : "sck_failed", source: source, id: id, message: "\(err)") }
     }
 }
 

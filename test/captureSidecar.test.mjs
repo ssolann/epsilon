@@ -89,6 +89,34 @@ describe('captureSidecar', () => {
         await expect(p2).rejects.toThrow(/snapshot timed out/);
     });
 
+    it('a snapshot error event carrying the request id rejects at once with its cause', async () => {
+        const h = harness();
+        const events = [];
+        h.sidecar.on('event', e => events.push(e));
+        const p = h.sidecar.snapshot({ displayId: 1, height: 384, quality: 80 });
+        p.catch(() => {});
+        const { id } = h.child().commands()[0];
+        const before = vi.getTimerCount();
+        h.child().emitEvent({ event: 'error', code: 'sck_failed', source: 'snapshot', id, message: 'ScreenCaptureKit: no display' });
+        expect(vi.getTimerCount()).toBe(before - 1);
+        await expect(p).rejects.toThrow('ScreenCaptureKit: no display');
+        await expect(p).rejects.toMatchObject({ code: 'sck_failed' });
+        expect(events).toEqual([{ event: 'error', code: 'sck_failed', source: 'snapshot', id, message: 'ScreenCaptureKit: no display' }]);
+    });
+
+    it('a snapshot error event without an id, or with an unknown one, leaves the request to the timeout', async () => {
+        const h = harness();
+        const p = h.sidecar.snapshot({ displayId: 1, height: 384, quality: 80 });
+        p.catch(() => {});
+        const { id } = h.child().commands()[0];
+        const before = vi.getTimerCount();
+        h.child().emitEvent({ event: 'error', code: 'sck_failed', source: 'snapshot', message: 'no id' });
+        h.child().emitEvent({ event: 'error', code: 'sck_failed', source: 'snapshot', id: id + 1000, message: 'other id' });
+        expect(vi.getTimerCount()).toBe(before);
+        vi.advanceTimersByTime(3001);
+        await expect(p).rejects.toThrow(/snapshot timed out/);
+    });
+
     it('logs and ignores a snapshot frame without an id', async () => {
         const log = vi.fn();
         const h = harness({ log });

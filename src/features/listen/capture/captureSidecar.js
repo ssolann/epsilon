@@ -181,6 +181,16 @@ function createCaptureSidecar(opts = {}) {
             return;
         }
         if (ev.event === 'error' && ev.source) lastErrorCode.set(ev.source, ev.code);
+        // A snapshot failure names its request: fail that promise now with the
+        // real cause rather than letting it hit the 3 s timeout.
+        if (ev.event === 'error' && ev.source === 'snapshot' && Number.isInteger(ev.id) && pending.has(ev.id)) {
+            const p = pending.get(ev.id);
+            pending.delete(ev.id);
+            clearTimeout(p.timer);
+            const err = new Error(ev.message || ev.code);
+            err.code = ev.code;
+            p.reject(err);
+        }
         emitter.emit('event', ev);
     };
 

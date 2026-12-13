@@ -63,7 +63,7 @@ func snapshot(_ c: Command) {
             payload.append(jpeg)
             out.write(.snapshot, payload)
         case .failure(let error):
-            out.error(error, source: "snapshot")
+            out.error(error, source: "snapshot", id: id)
         }
     }
 }
