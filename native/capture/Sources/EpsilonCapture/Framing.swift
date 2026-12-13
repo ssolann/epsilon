@@ -31,8 +31,16 @@ enum CaptureError: Error, CustomStringConvertible {
     }
 }
 
+/// Serialises every state change: command dispatch, source start/stop and the
+/// mic's configuration-change restart. Defined here (not in main.swift) so it
+/// is a lazily, thread-safely initialised global usable from every file.
+let commandQueue = DispatchQueue(label: "epsilon.capture.commands")
+
 /// The single stdout writer. Every frame is one write(2) under a lock, so
 /// frames from the audio queues and the command queue never interleave.
+///
+/// Never `print()`: all stdout goes through here. print is buffered stdio and
+/// would corrupt the frame stream.
 final class Output {
     static let shared = Output()
     private let lock = NSLock()
@@ -50,7 +58,10 @@ final class Output {
     }
 
     func event(_ fields: [String: Any]) {
-        guard let data = try? JSONSerialization.data(withJSONObject: fields) else { return }
+        guard let data = try? JSONSerialization.data(withJSONObject: fields) else {
+            log("event not serializable: \(fields)")
+            return
+        }
         write(.event, data)
     }
 
@@ -62,7 +73,7 @@ final class Output {
 
     func error(_ err: Error, source: String?) {
         if let c = err as? CaptureError { error(c.code, source: source, message: c.description) }
-        else { error("sck_failed", source: source, message: "\(err)") }
+        else { error(source == "mic" ? "device_lost" : "sck_failed", source: source, message: "\(err)") }
     }
 }
 

@@ -10,18 +10,44 @@ struct Command: Decodable {
     let quality: Int?
 }
 
-let commandQueue = DispatchQueue(label: "epsilon.capture.commands")
 let out = Output.shared
+let mic = MicSource()
 
 func stateEvent() {
-    out.event(["event": "state", "system": false, "mic": false])
+    out.event(["event": "state", "system": false, "mic": mic.isRunning])
 }
 
-func stopAll() {}
+func stopAll() {
+    mic.stop()
+}
+
+func startSource(_ name: String) {
+    do {
+        switch name {
+        case "mic": try mic.start()
+        default: out.error("bad_command", message: "unknown source \(name)")
+        }
+    } catch {
+        out.error(error, source: name)
+    }
+}
+
+func stopSource(_ name: String) {
+    switch name {
+    case "mic": mic.stop()
+    default: out.error("bad_command", message: "unknown source \(name)")
+    }
+}
 
 func handle(_ c: Command) {
     switch c.cmd {
-    case "start", "stop":
+    case "ping":
+        out.event(["event": "pong"])
+    case "start":
+        (c.sources ?? []).forEach(startSource)
+        stateEvent()
+    case "stop":
+        (c.sources ?? []).forEach(stopSource)
         stateEvent()
     case "snapshot":
         out.error("sck_failed", message: "snapshot not implemented yet")
@@ -30,10 +56,19 @@ func handle(_ c: Command) {
     }
 }
 
+/// Orderly exit with a hard deadline. `stopAll` must run on `commandQueue`,
+/// but a `start` may be blocking that queue for seconds behind the microphone
+/// permission dialog, and the supervisor never escalates to SIGKILL; the
+/// deadline keeps the sidecar from outliving the app.
+func shutdown() {
+    commandQueue.async { stopAll(); exit(0) }
+    DispatchQueue.global().asyncAfter(deadline: .now() + 2) { exit(0) }
+}
+
 // SIGTERM from the supervisor: stop sources, then exit.
 signal(SIGTERM, SIG_IGN)
-let termSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: commandQueue)
-termSource.setEventHandler { stopAll(); exit(0) }
+let termSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: DispatchQueue.global())
+termSource.setEventHandler { shutdown() }
 termSource.resume()
 
 out.event(["event": "ready"])
@@ -57,7 +92,7 @@ Thread.detachNewThread {
         }
         commandQueue.async { handle(command) }
     }
-    commandQueue.async { stopAll(); exit(0) }
+    shutdown()
 }
 
 dispatchMain()
