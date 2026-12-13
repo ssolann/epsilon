@@ -33,9 +33,13 @@ final class Resampler {
                 log("resampler: no converter from \(buffer.format)")
                 return
             }
-            // Average the channels rather than keep channel 0, so hard-panned
-            // stereo (common in system audio) is not half lost.
-            converter?.downmix = true
+            // Stereo: average the channels rather than keep channel 0, so
+            // hard-panned stereo (common in system audio) is not half lost.
+            // More than two (the voice-processing input node can report an
+            // aggregate layout such as 44100 Hz x9): averaging nine discrete
+            // channels gives zeros, so keep channel 0, "mic on input 1".
+            converter?.downmix = buffer.format.channelCount == 2
+            if buffer.format.channelCount > 2 { converter?.channelMap = [0] }
         }
         guard let converter else { return }
 

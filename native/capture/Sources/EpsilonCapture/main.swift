@@ -48,6 +48,24 @@ func stopSource(_ name: String) {
     }
 }
 
+func snapshot(_ c: Command) {
+    let id = c.id ?? 0
+    Snapshot.capture(displayId: c.displayId, height: c.height ?? 384, quality: c.quality ?? 80) { result in
+        commandQueue.async {
+            switch result {
+            case .success(let jpeg):
+                var payload = Data(capacity: 4 + jpeg.count)
+                var be = id.bigEndian
+                withUnsafeBytes(of: &be) { payload.append(contentsOf: $0) }
+                payload.append(jpeg)
+                out.write(.snapshot, payload)
+            case .failure(let error):
+                out.error(error, source: "snapshot")
+            }
+        }
+    }
+}
+
 func handle(_ c: Command) {
     // "ping" never reaches here: the reader thread answers it directly.
     switch c.cmd {
@@ -58,7 +76,7 @@ func handle(_ c: Command) {
         (c.sources ?? []).forEach(stopSource)
         stateEvent()
     case "snapshot":
-        out.error("sck_failed", message: "snapshot not implemented yet")
+        snapshot(c)
     default:
         out.error("bad_command", message: "unknown cmd \(c.cmd)")
     }
@@ -105,4 +123,7 @@ Thread.detachNewThread {
     shutdown()
 }
 
-dispatchMain()
+// A real main runloop, not dispatchMain(): ScreenCaptureKit schedules
+// observers on the main thread's CFRunLoop and logs "main thread has exited"
+// when none is running. RunLoop.main also drains the main dispatch queue.
+while true { RunLoop.main.run(mode: .default, before: .distantFuture) }

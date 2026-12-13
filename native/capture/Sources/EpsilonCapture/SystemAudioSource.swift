@@ -20,24 +20,59 @@ final class SystemAudioSource: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// Result of the async open, handed back across the semaphore. A class so
     /// the Task closure may write it (a captured `var` is rejected as a data race).
+    /// `abandoned` is set by `start()` when it gives up waiting: an open that
+    /// completes after that must stop its stream instead of handing it back.
     private final class OpenResult {
-        var value: Result<SCStream, Error>?
+        private let lock = NSLock()
+        private var value: Result<SCStream, Error>?
+        private var abandoned = false
+
+        /// Returns false when nobody is waiting any more.
+        func set(_ result: Result<SCStream, Error>) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if abandoned { return false }
+            value = result
+            return true
+        }
+
+        /// Takes the result, or marks the box abandoned when there is none yet.
+        func take() -> Result<SCStream, Error>? {
+            lock.lock()
+            defer { lock.unlock() }
+            if value == nil { abandoned = true }
+            return value
+        }
     }
+
+    /// Bound on the XPC round trips into replayd (SCShareableContent,
+    /// startCapture). Without one a wedged replayd blocks `commandQueue`
+    /// forever while pings still succeed.
+    private static let startTimeout: DispatchTimeInterval = .seconds(10)
+    private static let stopTimeout: DispatchTimeInterval = .seconds(3)
 
     func start() throws {
         if isRunning { return }
         let semaphore = DispatchSemaphore(value: 0)
         let result = OpenResult()
         Task {
+            let opened: Result<SCStream, Error>
             do {
-                result.value = .success(try await self.open())
+                opened = .success(try await self.open())
             } catch {
-                result.value = .failure(error)
+                opened = .failure(error)
             }
-            semaphore.signal()
+            if result.set(opened) {
+                semaphore.signal()
+            } else if case .success(let late) = opened {
+                log("system: open completed after timeout, discarding stream")
+                try? await late.stopCapture()
+            }
         }
-        semaphore.wait()
-        switch result.value {
+        _ = semaphore.wait(timeout: .now() + SystemAudioSource.startTimeout)
+        // On timeout take() finds no value and marks the box abandoned, so a
+        // late open stops its stream instead of leaking it.
+        switch result.take() {
         case .success(let s):
             stream = s
         case .failure(let failure):
@@ -48,7 +83,7 @@ final class SystemAudioSource: NSObject, SCStreamOutput, SCStreamDelegate {
             }
             throw CaptureError.sckFailed(ns.localizedDescription)
         case nil:
-            throw CaptureError.sckFailed("open produced no result")
+            throw CaptureError.sckFailed("timed out")
         }
         isRunning = true
         log("system: started")
@@ -82,7 +117,9 @@ final class SystemAudioSource: NSObject, SCStreamOutput, SCStreamDelegate {
                 try? await s.stopCapture()
                 semaphore.signal()
             }
-            semaphore.wait()
+            if semaphore.wait(timeout: .now() + SystemAudioSource.stopTimeout) == .timedOut {
+                log("system: stopCapture timed out, dropping the stream")
+            }
         }
         stream = nil
         isRunning = false
