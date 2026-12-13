@@ -12,7 +12,9 @@ enum Snapshot {
                         completion: @escaping (Result<Data, Error>) -> Void) {
         Task {
             do {
-                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+                // Only `displays` and `applications` are used; skipping the
+                // off-screen window list makes the lookup about 3x faster.
+                let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
                 var wanted: SCDisplay?
                 if let displayId {
                     wanted = content.displays.first { $0.displayID == displayId }
@@ -23,9 +25,14 @@ enum Snapshot {
                 guard let display = wanted ?? content.displays.first else {
                     throw CaptureError.sckFailed("no display")
                 }
-                let filter = SCContentFilter(display: display, excludingWindows: [])
+                let filter = SCContentFilter(display: display,
+                                             excludingApplications: parentApplications(in: content),
+                                             exceptingWindows: [])
                 let config = SCStreamConfiguration()
-                let targetHeight = max(height, 1)
+                // Clamp before any arithmetic: an absurd height would trap in
+                // Int(Double) and upscaling past the display is pointless.
+                let maxHeight = max(Int(CGDisplayPixelsHigh(display.displayID)), 1)
+                let targetHeight = min(max(height, 1), maxHeight)
                 let scale = Double(targetHeight) / Double(max(display.height, 1))
                 config.width = max(Int(Double(display.width) * scale), 1)
                 config.height = targetHeight
@@ -36,7 +43,7 @@ enum Snapshot {
                 }
                 completion(.success(jpeg))
             } catch {
-                completion(.failure(error))
+                completion(.failure(mapSCKError(error)))
             }
         }
     }
@@ -51,4 +58,13 @@ enum Snapshot {
         guard CGImageDestinationFinalize(destination) else { return nil }
         return data as Data
     }
+}
+
+/// The parent app's own windows (the Ask overlay, the listen bar) must not
+/// land in a snapshot sent to the model, nor its sounds in the system audio;
+/// `excludesCurrentProcessAudio` only covers this sidecar. Run from a
+/// terminal the parent is the shell and this excludes nothing, which is fine.
+func parentApplications(in content: SCShareableContent) -> [SCRunningApplication] {
+    let parent = getppid()
+    return content.applications.filter { $0.processID == parent }
 }

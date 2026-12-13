@@ -48,26 +48,28 @@ func stopSource(_ name: String) {
     }
 }
 
+/// Runs on the reader thread, never on `commandQueue`: a snapshot touches no
+/// shared state and `Output` is lock-protected, so it must not queue behind
+/// an audio start that can block `commandQueue` for seconds (the supervisor
+/// times a snapshot out after 3 s).
 func snapshot(_ c: Command) {
     let id = c.id ?? 0
     Snapshot.capture(displayId: c.displayId, height: c.height ?? 384, quality: c.quality ?? 80) { result in
-        commandQueue.async {
-            switch result {
-            case .success(let jpeg):
-                var payload = Data(capacity: 4 + jpeg.count)
-                var be = id.bigEndian
-                withUnsafeBytes(of: &be) { payload.append(contentsOf: $0) }
-                payload.append(jpeg)
-                out.write(.snapshot, payload)
-            case .failure(let error):
-                out.error(error, source: "snapshot")
-            }
+        switch result {
+        case .success(let jpeg):
+            var payload = Data(capacity: 4 + jpeg.count)
+            var be = id.bigEndian
+            withUnsafeBytes(of: &be) { payload.append(contentsOf: $0) }
+            payload.append(jpeg)
+            out.write(.snapshot, payload)
+        case .failure(let error):
+            out.error(error, source: "snapshot")
         }
     }
 }
 
 func handle(_ c: Command) {
-    // "ping" never reaches here: the reader thread answers it directly.
+    // "ping" and "snapshot" never reach here: the reader thread handles them.
     switch c.cmd {
     case "start":
         (c.sources ?? []).forEach(startSource)
@@ -75,8 +77,6 @@ func handle(_ c: Command) {
     case "stop":
         (c.sources ?? []).forEach(stopSource)
         stateEvent()
-    case "snapshot":
-        snapshot(c)
     default:
         out.error("bad_command", message: "unknown cmd \(c.cmd)")
     }
@@ -116,6 +116,10 @@ Thread.detachNewThread {
         // Output is lock-protected, so writing from this thread is safe.
         if command.cmd == "ping" {
             out.event(["event": "pong"])
+            continue
+        }
+        if command.cmd == "snapshot" {
+            snapshot(command)
             continue
         }
         commandQueue.async { handle(command) }

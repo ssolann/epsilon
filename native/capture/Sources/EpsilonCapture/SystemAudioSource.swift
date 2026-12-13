@@ -76,12 +76,7 @@ final class SystemAudioSource: NSObject, SCStreamOutput, SCStreamDelegate {
         case .success(let s):
             stream = s
         case .failure(let failure):
-            let ns = failure as NSError
-            // SCStreamError.userDeclined: Screen Recording refused in TCC.
-            if ns.domain == "com.apple.ScreenCaptureKit.SCStreamErrorDomain" && ns.code == -3801 {
-                throw CaptureError.permissionDenied("screen")
-            }
-            throw CaptureError.sckFailed(ns.localizedDescription)
+            throw mapSCKError(failure)
         case nil:
             throw CaptureError.sckFailed("timed out")
         }
@@ -92,7 +87,9 @@ final class SystemAudioSource: NSObject, SCStreamOutput, SCStreamDelegate {
     private func open() async throws -> SCStream {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard let display = content.displays.first else { throw CaptureError.sckFailed("no display") }
-        let filter = SCContentFilter(display: display, excludingWindows: [])
+        let filter = SCContentFilter(display: display,
+                                     excludingApplications: parentApplications(in: content),
+                                     exceptingWindows: [])
         let config = SCStreamConfiguration()
         config.capturesAudio = true
         config.excludesCurrentProcessAudio = true
@@ -130,6 +127,11 @@ final class SystemAudioSource: NSObject, SCStreamOutput, SCStreamDelegate {
     // MARK: SCStreamOutput
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        // A stream `stop()` already tore down (or a timed-out open discarded)
+        // may still deliver a few buffers; a stale push would only append
+        // silence-adjacent samples to a flushed resampler, so a plain
+        // comparison is enough here.
+        guard stream === self.stream else { return }
         guard type == .audio, sampleBuffer.isValid,
               let description = sampleBuffer.formatDescription,
               var asbd = description.audioStreamBasicDescription,

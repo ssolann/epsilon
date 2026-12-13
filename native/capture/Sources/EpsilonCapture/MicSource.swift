@@ -15,6 +15,14 @@ final class MicSource {
     /// True only while the engine runs with voice processing (echo
     /// cancellation) actually engaged; false after the fallback below.
     private(set) var voiceProcessing = false
+    /// When the voice-processing start last failed and the fallback was taken.
+    /// A failed VPIO start can itself post a configuration change, whose
+    /// `restart()` would try VPIO again and sit through another ~8 s outage;
+    /// while this is recent, `start()` goes straight to the plain path. Only a
+    /// user-initiated `stop()` clears it, so a later stop/start retries
+    /// echo cancellation.
+    private var voiceProcessingFailedAt: Date?
+    private static let voiceProcessingRetryAfter: TimeInterval = 60
     /// Called on `commandQueue` after a restart fails and the mic is gone, so
     /// the supervisor's state stays truthful.
     var stateChanged: (() -> Void)?
@@ -25,11 +33,17 @@ final class MicSource {
 
         let input = engine.inputNode
         var vpio = false
-        do {
-            try input.setVoiceProcessingEnabled(true)
-            vpio = true
-        } catch {
-            log("mic: voice processing unavailable (\(error)); continuing without it")
+        if let failedAt = voiceProcessingFailedAt,
+           Date().timeIntervalSince(failedAt) < MicSource.voiceProcessingRetryAfter {
+            log("mic: voice processing failed \(Int(Date().timeIntervalSince(failedAt))) s ago, starting without echo cancellation")
+            try? input.setVoiceProcessingEnabled(false)
+        } else {
+            do {
+                try input.setVoiceProcessingEnabled(true)
+                vpio = true
+            } catch {
+                log("mic: voice processing unavailable (\(error)); continuing without it")
+            }
         }
 
         var format: AVAudioFormat
@@ -42,6 +56,7 @@ final class MicSource {
             // running without echo cancellation is acceptable there.
             guard vpio else { throw CaptureError.deviceLost("\(error)") }
             log("mic: voice processing failed (\(error)), retrying without echo cancellation")
+            voiceProcessingFailedAt = Date()
             vpio = false
             try? input.setVoiceProcessingEnabled(false)
             do {
@@ -82,8 +97,16 @@ final class MicSource {
         return format
     }
 
+    /// User-initiated stop. Also forgets a recent voice-processing failure, so
+    /// the next `start()` tries echo cancellation again.
     func stop() {
         guard isRunning else { return }
+        teardown()
+        voiceProcessingFailedAt = nil
+        log("mic: stopped")
+    }
+
+    private func teardown() {
         if let observer {
             NotificationCenter.default.removeObserver(observer)
             self.observer = nil
@@ -93,15 +116,14 @@ final class MicSource {
         isRunning = false
         voiceProcessing = false
         resampler.flush()
-        log("mic: stopped")
     }
 
     /// Configuration change (device switch): tear down and go through `start`
-    /// again, so voice processing is attempted first on the new device.
+    /// again, which tries voice processing first unless it failed recently.
     private func restart() {
         guard isRunning else { return }
         log("mic: configuration changed, restarting")
-        stop()
+        teardown()
         do {
             try start()
         } catch {

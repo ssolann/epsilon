@@ -31,6 +31,18 @@ enum CaptureError: Error, CustomStringConvertible {
     }
 }
 
+/// Normalises an error from a ScreenCaptureKit call. SCStreamError.userDeclined
+/// (-3801) means Screen Recording was refused in TCC and must surface as
+/// `permission_denied` from both the system-audio and the snapshot path.
+func mapSCKError(_ error: Error) -> CaptureError {
+    if let c = error as? CaptureError { return c }
+    let ns = error as NSError
+    if ns.domain == "com.apple.ScreenCaptureKit.SCStreamErrorDomain" && ns.code == -3801 {
+        return .permissionDenied("screen")
+    }
+    return .sckFailed(ns.localizedDescription)
+}
+
 /// Serialises every state change: command dispatch, source start/stop and the
 /// mic's configuration-change restart. Defined here (not in main.swift) so it
 /// is a lazily, thread-safely initialised global usable from every file.
