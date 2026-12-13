@@ -55,7 +55,9 @@ function createCaptureSidecar(opts = {}) {
 
     const send = (obj) => {
         if (!child || child.exitCode !== null) return false;
-        child.stdin.write(JSON.stringify(obj) + '\n');
+        const { stdin } = child;
+        if (!stdin || stdin.destroyed || stdin.writableEnded) return false;
+        stdin.write(JSON.stringify(obj) + '\n');
         return true;
     };
 
@@ -123,25 +125,23 @@ function createCaptureSidecar(opts = {}) {
         try { c.kill('SIGKILL'); } catch (_) { /* already gone */ }
     };
 
-    const scheduleRespawn = () => {
-        if (shuttingDown || wanted.size === 0 || respawnTimer) return;
+    // Decides whether the child comes back after an exit. Returns the backoff
+    // delay, or null with `gaveUp` set when the per-minute limit refused it.
+    const planRespawn = () => {
+        if (shuttingDown || wanted.size === 0 || respawnTimer) return { delay: null, gaveUp: false };
         const now = Date.now();
         respawnTimes = respawnTimes.filter(t => now - t < 60 * 1000);
         if (respawnTimes.length >= MAX_RESPAWNS_PER_MINUTE) {
             log('gave up: more than', MAX_RESPAWNS_PER_MINUTE, 'respawns in a minute');
-            setState({ running: false, reconnecting: false, system: false, mic: false });
-            return;
+            return { delay: null, gaveUp: true };
         }
         const delay = BACKOFF_MS[Math.min(respawnTimes.length, BACKOFF_MS.length - 1)];
         respawnTimes.push(now);
-        setState({ running: false, reconnecting: true });
-        respawnTimer = setTimeout(() => {
-            respawnTimer = null;
-            launch();
-            send({ cmd: 'start', sources: [...wanted] });
-        }, delay);
+        return { delay, gaveUp: false };
     };
 
+    // Keyed off 'close', not 'exit': a failed spawn (ENOENT, EACCES) emits
+    // 'error' and 'close' but never 'exit'. Emits exactly one state event.
     const onExit = (c, code, signal) => {
         if (c !== child) return;
         log('exited', code, signal);
@@ -149,8 +149,13 @@ function createCaptureSidecar(opts = {}) {
         child = null;
         parser = null;
         failPending('capture sidecar exited');
-        if (shuttingDown) { setState({ running: false, reconnecting: false, system: false, mic: false }); return; }
-        scheduleRespawn();
+        const { delay, gaveUp } = planRespawn();
+        setState({ running: false, reconnecting: delay !== null, system: false, mic: false });
+        if (delay === null) {
+            if (gaveUp) emitter.emit('event', { event: 'gave_up' });
+            return;
+        }
+        respawnTimer = setTimeout(() => { respawnTimer = null; launch(); }, delay);
     };
 
     const launch = () => {
@@ -170,9 +175,13 @@ function createCaptureSidecar(opts = {}) {
             try { parser.push(chunk); } catch (err) { log('frame handler threw:', err && err.stack || err); }
         });
         c.stderr.on('data', chunk => { log('stderr:', String(chunk).trimEnd()); });
+        c.stdin.on('error', err => { log('stdin error:', err.code || err.message); });
         c.on('error', err => { log('spawn error:', err.message); });
-        c.on('exit', (code, signal) => onExit(c, code, signal));
+        c.on('close', (code, signal) => onExit(c, code, signal));
         startHeartbeat();
+        // Every spawn (first launch, respawn, or a launch forced during backoff)
+        // brings the wanted sources back, so no caller has to re-send them.
+        if (wanted.size > 0) send({ cmd: 'start', sources: [...wanted] });
     };
 
     const ensureRunning = () => {
@@ -182,11 +191,14 @@ function createCaptureSidecar(opts = {}) {
         }
     };
 
-    emitter.start = async (sources) => {
+    emitter.start = (sources) => {
         shuttingDown = false;
+        respawnTimes = [];   // a user-initiated start gets fresh backoff
         for (const s of sources) wanted.add(s);
+        const wasRunning = Boolean(child);
         ensureRunning();
-        send({ cmd: 'start', sources: [...sources] });
+        // A fresh launch already sent every wanted source.
+        if (wasRunning) send({ cmd: 'start', sources: [...sources] });
     };
 
     emitter.stop = (sources) => {
@@ -216,9 +228,10 @@ function createCaptureSidecar(opts = {}) {
         shuttingDown = true;
         if (respawnTimer) { clearTimeout(respawnTimer); respawnTimer = null; }
         stopHeartbeat();
-        if (!child) return;
-        send({ cmd: 'stop', sources: [...wanted] });
+        const sources = [...wanted];
         wanted.clear();
+        if (!child) return;
+        send({ cmd: 'stop', sources });
         try { child.stdin.end(); } catch (_) { /* closed */ }
         try { child.kill('SIGTERM'); } catch (_) { /* gone */ }
     };

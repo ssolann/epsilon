@@ -7,25 +7,45 @@ const { createCaptureSidecar } = require('../src/features/listen/capture/capture
 const { encodeFrame, FRAME } = require('../src/features/listen/capture/frames');
 
 class FakeChild extends EventEmitter {
-    constructor() {
+    // deferTerm: SIGTERM closes the child 50 ms later (like a real process
+    // winding down) instead of synchronously.
+    constructor({ deferTerm = false } = {}) {
         super();
         this.stdout = new EventEmitter();
         this.stderr = new EventEmitter();
-        this.stdin = { written: [], write: (s) => { this.stdin.written.push(s); return true; }, end: vi.fn() };
+        this.stdin = Object.assign(new EventEmitter(), {
+            written: [],
+            writableEnded: false,
+            destroyed: false,
+            write: (s) => { if (this.stdin.writableEnded) throw new Error('write after end'); this.stdin.written.push(s); return true; },
+            end: vi.fn(() => { this.stdin.writableEnded = true; }),
+        });
         this.pid = 4242;
         this.exitCode = null;
-        this.kill = vi.fn((sig) => { this.exitCode = 0; this.emit('exit', 0, sig || null); });
+        this.kill = vi.fn((sig) => {
+            if (deferTerm && sig === 'SIGTERM') { setTimeout(() => this.finish(0, sig), 50); return; }
+            this.finish(0, sig || null);
+        });
     }
     // Test helpers
+    finish(code, signal) { this.exitCode = code; this.emit('exit', code, signal); this.emit('close', code, signal); }
     emitFrame(type, payload) { this.stdout.emit('data', encodeFrame(type, payload)); }
     emitEvent(obj) { this.emitFrame(FRAME.EVENT, Buffer.from(JSON.stringify(obj))); }
     commands() { return this.stdin.written.map(l => JSON.parse(l)); }
-    crash(code = 1) { this.exitCode = code; this.emit('exit', code, null); }
+    crash(code = 1) { this.finish(code, null); }
+    // Real Node on ENOENT/EACCES: 'error' then 'close', never 'exit', pid undefined.
+    failSpawn() {
+        this.pid = undefined;
+        this.exitCode = -2;
+        this.stdin.destroyed = true;
+        this.emit('error', Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' }));
+        this.emit('close', -2, null);
+    }
 }
 
-function harness(log = () => {}) {
+function harness({ log = () => {}, deferTerm = false } = {}) {
     const children = [];
-    const spawn = vi.fn(() => { const c = new FakeChild(); children.push(c); return c; });
+    const spawn = vi.fn(() => { const c = new FakeChild({ deferTerm }); children.push(c); return c; });
     const sidecar = createCaptureSidecar({ spawn, binaryPath: '/fake/epsilon-capture', log });
     return { spawn, children, sidecar, child: () => children[children.length - 1] };
 }
@@ -71,7 +91,7 @@ describe('captureSidecar', () => {
 
     it('logs and ignores a snapshot frame without an id', async () => {
         const log = vi.fn();
-        const h = harness(log);
+        const h = harness({ log });
         const p = h.sidecar.snapshot({ displayId: 1, height: 384, quality: 80 });
         p.catch(() => {});
         expect(() => h.child().emitFrame(FRAME.SNAPSHOT, Buffer.from([0xff, 0xd8]))).not.toThrow();
@@ -185,7 +205,7 @@ describe('captureSidecar', () => {
 
     it('contains a throwing frame listener and keeps delivering later frames', async () => {
         const log = vi.fn();
-        const h = harness(log);
+        const h = harness({ log });
         await h.sidecar.start(['system']);
         const got = [];
         h.sidecar.once('system-audio', () => { throw new Error('listener boom'); });
@@ -195,6 +215,144 @@ describe('captureSidecar', () => {
         h.child().emitFrame(FRAME.SYSTEM_AUDIO, Buffer.from([2]));
         expect(got).toEqual([Buffer.from([2])]);
         expect(h.children[0].kill).not.toHaveBeenCalled();
+    });
+
+    it('a snapshot during backoff launches early and the new child gets start before snapshot', async () => {
+        const h = harness();
+        await h.sidecar.start(['system', 'mic']);
+        h.child().crash();
+        vi.advanceTimersByTime(100);
+        const p = h.sidecar.snapshot({ displayId: 1, height: 384, quality: 80 });
+        p.catch(() => {});
+        expect(h.children).toHaveLength(2);
+        expect(h.child().commands().map(c => c.cmd)).toEqual(['start', 'snapshot']);
+        expect(h.child().commands()[0]).toEqual({ cmd: 'start', sources: ['system', 'mic'] });
+        vi.advanceTimersByTime(5000);
+        expect(h.children).toHaveLength(2);
+    });
+
+    it('start during backoff launches early with the union of wanted sources', async () => {
+        const h = harness();
+        await h.sidecar.start(['system']);
+        h.child().crash();
+        vi.advanceTimersByTime(100);
+        await h.sidecar.start(['mic']);
+        expect(h.children).toHaveLength(2);
+        expect(h.child().commands()).toEqual([{ cmd: 'start', sources: ['system', 'mic'] }]);
+        vi.advanceTimersByTime(5000);
+        expect(h.children).toHaveLength(2);
+    });
+
+    it('start while running only sends the new sources', async () => {
+        const h = harness();
+        await h.sidecar.start(['system']);
+        await h.sidecar.start(['mic']);
+        expect(h.child().commands()).toEqual([
+            { cmd: 'start', sources: ['system'] },
+            { cmd: 'start', sources: ['mic'] },
+        ]);
+        expect(h.sidecar.wantedSources()).toEqual(['system', 'mic']);
+    });
+
+    it('a failed spawn (error + close, no exit) schedules a respawn and emits state', async () => {
+        const h = harness();
+        const states = [];
+        h.sidecar.on('state', s => states.push(s));
+        await h.sidecar.start(['system']);
+        expect(() => h.child().failSpawn()).not.toThrow();
+        expect(states).toEqual([{ running: false, reconnecting: true, system: false, mic: false }]);
+        vi.advanceTimersByTime(500);
+        expect(h.children).toHaveLength(2);
+        expect(h.child().commands()[0]).toEqual({ cmd: 'start', sources: ['system'] });
+    });
+
+    it('a crash with nothing wanted emits one state event with reconnecting:false', async () => {
+        const h = harness();
+        const states = [];
+        await h.sidecar.start(['system']);
+        h.sidecar.stop(['system']);
+        h.sidecar.on('state', s => states.push(s));
+        h.child().crash();
+        vi.advanceTimersByTime(5000);
+        expect(states).toEqual([{ running: false, reconnecting: false, system: false, mic: false }]);
+        expect(h.children).toHaveLength(1);
+    });
+
+    it('a crash emits one state event before the respawn is armed', async () => {
+        const h = harness();
+        const states = [];
+        await h.sidecar.start(['system']);
+        h.sidecar.on('state', s => states.push(s));
+        h.child().crash();
+        expect(states).toEqual([{ running: false, reconnecting: true, system: false, mic: false }]);
+    });
+
+    it('giving up emits a gave_up event after the state event', async () => {
+        const h = harness();
+        const order = [];
+        h.sidecar.on('state', s => order.push(['state', s]));
+        h.sidecar.on('event', e => order.push(['event', e]));
+        await h.sidecar.start(['system']);
+        for (let i = 0; i < 5; i++) { h.child().crash(); vi.advanceTimersByTime(2000); }
+        order.length = 0;
+        h.child().crash();
+        expect(order).toEqual([
+            ['state', { running: false, reconnecting: false, system: false, mic: false }],
+            ['event', { event: 'gave_up' }],
+        ]);
+    });
+
+    it('a user start after give-up gets fresh backoff', async () => {
+        const h = harness();
+        await h.sidecar.start(['system']);
+        for (let i = 0; i < 6; i++) { h.child().crash(); vi.advanceTimersByTime(2000); }
+        expect(h.children).toHaveLength(6);
+        await h.sidecar.start(['system']);
+        expect(h.children).toHaveLength(7);
+        h.child().crash();
+        vi.advanceTimersByTime(500);
+        expect(h.children).toHaveLength(8);
+    });
+
+    it('stdin errors are logged, not thrown', async () => {
+        const log = vi.fn();
+        const h = harness({ log });
+        await h.sidecar.start(['system']);
+        expect(() => h.child().stdin.emit('error', Object.assign(new Error('broken pipe'), { code: 'EPIPE' }))).not.toThrow();
+        expect(log).toHaveBeenCalledWith('stdin error:', 'EPIPE');
+    });
+
+    it('shutdown twice, then start while the child is still closing, writes nothing and throws nothing', async () => {
+        const h = harness({ deferTerm: true });
+        await h.sidecar.start(['system']);
+        const first = h.child();
+        h.sidecar.shutdown();
+        expect(first.commands().map(c => c.cmd)).toEqual(['start', 'stop']);
+        expect(h.sidecar.wantedSources()).toEqual([]);
+        expect(() => h.sidecar.shutdown()).not.toThrow();
+        expect(() => h.sidecar.start(['system'])).not.toThrow();
+        expect(first.commands().map(c => c.cmd)).toEqual(['start', 'stop']);
+        expect(h.children).toHaveLength(1);
+        // Once the old child closes, the requested start brings a new one up.
+        vi.advanceTimersByTime(50);
+        vi.advanceTimersByTime(500);
+        expect(h.children).toHaveLength(2);
+        expect(h.child().commands()).toEqual([{ cmd: 'start', sources: ['system'] }]);
+    });
+
+    it('shutdown with no child clears wanted sources', async () => {
+        const h = harness();
+        await h.sidecar.start(['system']);
+        h.sidecar.stop(['system']);
+        h.child().crash();
+        h.sidecar.start(['mic']);
+        h.child().crash();
+        // wanted = {mic}, respawn pending, no child
+        h.sidecar.shutdown();
+        expect(h.sidecar.wantedSources()).toEqual([]);
+        vi.advanceTimersByTime(5000);
+        expect(h.children).toHaveLength(2);
+        expect(vi.getTimerCount()).toBe(0);
     });
 
     it('shutdown sends stop, ends stdin, SIGTERMs, and does not respawn', async () => {
