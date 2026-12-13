@@ -15,75 +15,34 @@ const getWindowPool = () => {
 const sessionRepository = require('../common/repositories/session');
 const askRepository = require('./repositories');
 const { getSystemPrompt } = require('../common/prompts/promptBuilder');
-const path = require('node:path');
-const fs = require('node:fs');
-const os = require('os');
-const util = require('util');
-const execFile = util.promisify(require('child_process').execFile);
 const { desktopCapturer } = require('electron');
 const modelStateService = require('../common/services/modelStateService');
 const { decideScreenAttachment, applyScreenContextToggle, canSubmit } = require('./screenContext');
 // Lazy: settingsService requires windowManager, which requires this module.
 const getSettingsService = () => require('../settings/settingsService');
 
-// Try to load sharp, but don't fail if it's not available
-let sharp;
-try {
-    sharp = require('sharp');
-    console.log('[AskService] Sharp module loaded successfully');
-} catch (error) {
-    console.warn('[AskService] Sharp module not available:', error.message);
-    console.warn('[AskService] Screenshot functionality will work with reduced image processing capabilities');
-    sharp = null;
-}
 let lastScreenshot = null;
 
 async function captureScreenshot(options = {}) {
     if (process.platform === 'darwin') {
         try {
-            const tempPath = path.join(os.tmpdir(), `screenshot-${Date.now()}.jpg`);
+            const { screen } = require('electron');
+            const { getCaptureSidecar } = require('../listen/capture/captureSidecar');
+            const height = 384;
 
-            await execFile('screencapture', ['-x', '-t', 'jpg', tempPath]);
-
-            const imageBuffer = await fs.promises.readFile(tempPath);
-            await fs.promises.unlink(tempPath);
-
-            if (sharp) {
-                try {
-                    // Try using sharp for optimal image processing
-                    const resizedBuffer = await sharp(imageBuffer)
-                        .resize({ height: 384 })
-                        .jpeg({ quality: 80 })
-                        .toBuffer();
-
-                    const base64 = resizedBuffer.toString('base64');
-                    const metadata = await sharp(resizedBuffer).metadata();
-
-                    lastScreenshot = {
-                        base64,
-                        width: metadata.width,
-                        height: metadata.height,
-                        timestamp: Date.now(),
-                    };
-
-                    return { success: true, base64, width: metadata.width, height: metadata.height };
-                } catch (sharpError) {
-                    console.warn('Sharp module failed, falling back to basic image processing:', sharpError.message);
-                }
+            // The display the overlay is on; the sidecar falls back to the main display.
+            let displayId;
+            const header = getWindowPool()?.get('header');
+            if (header && !header.isDestroyed()) {
+                const b = header.getBounds();
+                displayId = screen.getDisplayNearestPoint({ x: b.x + b.width / 2, y: b.y + b.height / 2 }).id;
             }
-            
-            // Fallback: Return the original image without resizing
-            console.log('[AskService] Using fallback image processing (no resize/compression)');
-            const base64 = imageBuffer.toString('base64');
-            
-            lastScreenshot = {
-                base64,
-                width: null, // We don't have metadata without sharp
-                height: null,
-                timestamp: Date.now(),
-            };
 
-            return { success: true, base64, width: null, height: null };
+            // Rejects when the sidecar times out (3 s) or exits mid-request.
+            const { jpeg } = await getCaptureSidecar().snapshot({ displayId, height, quality: 80 });
+            const base64 = jpeg.toString('base64');
+            lastScreenshot = { base64, width: null, height, timestamp: Date.now() };
+            return { success: true, base64, width: null, height };
         } catch (error) {
             console.error('Failed to capture screenshot:', error);
             return { success: false, error: error.message };
