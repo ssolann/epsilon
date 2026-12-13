@@ -113,3 +113,6 @@ data/*.db-wal
 out/
 dist/
 build/ 
+
+# Swift build products (the built binary is committed under src/ui/assets)
+native/capture/.build/
