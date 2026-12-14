@@ -18,6 +18,7 @@ const SOURCE_RETRY_DELAY_MS = 1000;
 const MAX_SOURCE_RETRIES_PER_MINUTE = 5;
 const SOURCE_FAILED_COOLDOWN_MS = 60 * 1000;
 const READY_TIMEOUT_MS = 5000;
+const KNOWN_SOURCES = ['system', 'mic'];
 
 function resolveBinaryPath() {
     let app = null;
@@ -46,7 +47,7 @@ function createCaptureSidecar(opts = {}) {
     let pending = new Map();         // snapshot id -> { resolve, reject, timer }
     let nextSnapshotId = 1;
     let pingTimer = null;
-    let pongTimer = null;
+    let lastPong = null;             // clock of the last pong (or ready); null until the child has said ready
     let respawnTimer = null;
     let respawnTimes = [];           // timestamps of recent respawns
     let sourceRetryTimer = null;     // pending re-start of sources the binary reported dead
@@ -71,19 +72,22 @@ function createCaptureSidecar(opts = {}) {
 
     const stopHeartbeat = () => {
         if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
-        if (pongTimer) { clearTimeout(pongTimer); pongTimer = null; }
+        lastPong = null;
     };
 
+    // The pong deadline is armed at `ready` (or the first pong), not at spawn:
+    // a first launch slowed by a Gatekeeper/XProtect scan must not be SIGKILLed
+    // before it has had a chance to answer. `waitForReady`'s own timeout bounds
+    // the user-visible wait meanwhile.
     const startHeartbeat = () => {
         stopHeartbeat();
         pingTimer = setInterval(() => {
-            send({ cmd: 'ping' });
-            if (!pongTimer) {
-                pongTimer = setTimeout(() => {
-                    log('no pong for', PONG_TIMEOUT_MS, 'ms, treating as crashed');
-                    killChild();
-                }, PONG_TIMEOUT_MS);
+            if (lastPong !== null && Date.now() - lastPong >= PONG_TIMEOUT_MS) {
+                log('no pong for', PONG_TIMEOUT_MS, 'ms, treating as crashed');
+                killChild();
+                return;
             }
+            send({ cmd: 'ping' });
         }, PING_INTERVAL_MS);
     };
 
@@ -168,10 +172,11 @@ function createCaptureSidecar(opts = {}) {
     const onEvent = (ev) => {
         if (!ev) return;
         if (ev.event === 'pong') {
-            if (pongTimer) { clearTimeout(pongTimer); pongTimer = null; }
+            lastPong = Date.now();
             return;
         }
         if (ev.event === 'ready') {
+            lastPong = Date.now();
             setState({ running: true, reconnecting: false });
             return;
         }
@@ -268,16 +273,22 @@ function createCaptureSidecar(opts = {}) {
     };
 
     emitter.start = (sources) => {
+        const known = [];
+        for (const s of sources) {
+            if (!KNOWN_SOURCES.includes(s)) { log('ignoring unknown source', s); continue; }
+            known.push(s);
+        }
+        if (known.length === 0) return;
         shuttingDown = false;
         respawnTimes = [];   // a user-initiated start gets fresh backoff
-        for (const s of sources) {
+        for (const s of known) {
             wanted.add(s);
             forgetSourceRetry(s);         // and a fresh source-retry budget
         }
         const wasRunning = Boolean(child);
         ensureRunning();
         // A fresh launch already sent every wanted source.
-        if (wasRunning) send({ cmd: 'start', sources: [...sources] });
+        if (wasRunning) send({ cmd: 'start', sources: known });
     };
 
     emitter.stop = (sources) => {

@@ -142,6 +142,33 @@ describe('captureSidecar', () => {
         expect(h.children).toHaveLength(2);
     });
 
+    it('does not enforce the pong deadline before ready; 6 s of silence after ready kills the child', async () => {
+        const h = harness();
+        await h.sidecar.start(['mic']);
+        const first = h.child();
+        // A first launch slowed by a Gatekeeper scan: pinged, never answered, not killed.
+        vi.advanceTimersByTime(10000);
+        expect(first.commands().filter(c => c.cmd === 'ping')).toHaveLength(5);
+        expect(first.kill).not.toHaveBeenCalled();
+        expect(h.children).toHaveLength(1);
+        first.emitEvent({ event: 'ready' });
+        vi.advanceTimersByTime(5999);
+        expect(first.kill).not.toHaveBeenCalled();
+        vi.advanceTimersByTime(1);
+        expect(first.kill).toHaveBeenCalled();
+    });
+
+    it('ignores unknown sources: they are logged, not sent, and alone they spawn nothing', async () => {
+        const log = vi.fn();
+        const h = harness({ log });
+        h.sidecar.start(['camera']);
+        expect(h.spawn).not.toHaveBeenCalled();
+        expect(log).toHaveBeenCalledWith('ignoring unknown source', 'camera');
+        h.sidecar.start(['system', 'camera']);
+        expect(h.child().commands()).toEqual([{ cmd: 'start', sources: ['system'] }]);
+        expect(h.sidecar.wantedSources()).toEqual(['system']);
+    });
+
     it('respawns with backoff and re-sends the last start', async () => {
         const h = harness();
         await h.sidecar.start(['system', 'mic']);

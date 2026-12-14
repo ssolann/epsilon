@@ -624,6 +624,12 @@ class SttService {
         });
         await sidecar.start(['system', 'mic']);
         const ok = await sidecar.waitForReady();
+        if (!this.detachSidecar) {
+            // A Stop or a permission failure during the wait already detached
+            // and stopped the sidecar: a late 'ready' is not a running capture.
+            console.log('[SttService] capture sidecar start cancelled while waiting for ready');
+            return false;
+        }
         if (!ok) {
             this.stopMacOSAudioCapture();
             console.error('[SttService] capture sidecar did not become ready');

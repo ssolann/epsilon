@@ -12,6 +12,7 @@ class ListenService {
         this.summaryService = new SummaryService();
         this.currentSessionId = null;
         this.isInitializingSession = false;
+        this.captureFailing = false;
 
         this.setupServiceCallbacks();
         // The sidecar getter is lazy: subscribing spawns nothing.
@@ -51,6 +52,36 @@ class ListenService {
     }
 
     /**
+     * Closes the session because capture is gone (the sidecar never became
+     * ready, the supervisor gave up, or macOS refused a permission) and tells
+     * the header, which shows the session as ended with `error`.
+     *
+     * Runs at most once per session: `closeSession` empties the STT sessions
+     * before its first await, so a second call in the same tick already sees
+     * an inactive session; `captureFailing` covers the rest of the close, and
+     * makes a concurrent Stop click stand aside. Never rejects.
+     */
+    async failSession(error) {
+        if (this.captureFailing || !this.sttService.isSessionActive()) return;
+        this.captureFailing = true;
+        console.error('[ListenService] capture failed, closing session:', error);
+        try {
+            await this.closeSession();
+            this.sendToRenderer('session-state-changed', { isActive: false });
+            const { windowPool } = require('../../window/windowManager');
+            const header = windowPool.get('header');
+            if (header && !header.isDestroyed()) {
+                header.webContents.send('listen:changeSessionResult', { success: false, closed: true, error });
+            }
+        } catch (err) {
+            // Fire-and-forget from a sync listener: never an unhandled rejection.
+            console.error('[ListenService] closing the session after a capture failure threw:', err);
+        } finally {
+            this.captureFailing = false;
+        }
+    }
+
+    /**
      * The native capture sidecar respawns itself after a crash and retries a
      * dead source on its own; the UI only hears about it when the supervisor
      * gives up or when macOS refused a permission. Reconnects and recoverable
@@ -60,31 +91,6 @@ class ListenService {
         const { getCaptureSidecar } = require('./capture/captureSidecar');
         const { captureFailureReason } = require('./captureFailure');
         const sidecar = getCaptureSidecar();
-
-        // Runs at most once per session: `closeSession` empties the STT
-        // sessions before its first await, so a second event in the same
-        // tick already sees an inactive session; `captureFailing` covers the
-        // rest of the close, and makes a concurrent Stop click stand aside.
-        this.captureFailing = false;
-        const failSession = async (error) => {
-            if (this.captureFailing || !this.sttService.isSessionActive()) return;
-            this.captureFailing = true;
-            console.error('[ListenService] capture failed, closing session:', error);
-            try {
-                await this.closeSession();
-                this.sendToRenderer('session-state-changed', { isActive: false });
-                const { windowPool } = require('../../window/windowManager');
-                const header = windowPool.get('header');
-                if (header && !header.isDestroyed()) {
-                    header.webContents.send('listen:changeSessionResult', { success: false, closed: true, error });
-                }
-            } catch (err) {
-                // Fire-and-forget from a sync listener: never an unhandled rejection.
-                console.error('[ListenService] closing the session after a capture failure threw:', err);
-            } finally {
-                this.captureFailing = false;
-            }
-        };
 
         // A `running: false, reconnecting: false` state also arrives on a
         // normal stop, so the session is never failed from here; the
@@ -108,7 +114,7 @@ class ListenService {
                 console.error('[ListenService] capture sidecar error:', ev.code, ev.source || '', ev.message || '');
             }
             const reason = captureFailureReason(ev, { audioRunning: this.sttService.isMacOSAudioRunning() });
-            if (reason) failSession(reason);
+            if (reason) void this.failSession(reason);
         });
     }
 
@@ -121,8 +127,10 @@ class ListenService {
             switch (listenButtonText) {
                 case 'Listen':
                     console.log('[ListenService] changeSession to "Listen"');
-                    // The listen renderer runs the audio capture, so it has to be
-                    // loaded before initializeSession tells it to start.
+                    // The listen renderer has to be loaded first: initializeSession
+                    // ends by sending it `change-listen-capture-state`, and the
+                    // renderer answers that with `listen:startMacosSystemAudio`,
+                    // which is what starts the capture sidecar.
                     listenWindow = await ensureFeatureWindow('listen');
                     internalBridge.emit('window:requestVisibility', { name: 'listen', visible: true });
                     await this.initializeSession();
@@ -371,6 +379,10 @@ class ListenService {
             }
             const started = await this.startMacOSAudioCapture();
             if (started === false) {
+                // A session without capture is a dead session: close it and
+                // answer the header, the same path a later capture failure
+                // takes. Not awaited, so the IPC reply is not held up.
+                void this.failSession('Audio capture failed to start');
                 return { success: false, error: 'capture sidecar failed to start' };
             }
             return { success: true, error: null };

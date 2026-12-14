@@ -128,9 +128,11 @@ final class SystemAudioSource: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         // A stream `stop()` already tore down (or a timed-out open discarded)
-        // may still deliver a few buffers; a stale push would only append
-        // silence-adjacent samples to a flushed resampler, so a plain
-        // comparison is enough here.
+        // may still deliver a few buffers. This runs on `sampleQueue` while
+        // `self.stream` is written on `commandQueue`: a deliberate unlocked
+        // pointer compare. A torn read is impossible for a single pointer,
+        // and the worst outcome is a stale frame dropped or one appended to a
+        // resampler that is flushed right after, so no lock is taken here.
         guard stream === self.stream else { return }
         guard type == .audio, sampleBuffer.isValid,
               let description = sampleBuffer.formatDescription,

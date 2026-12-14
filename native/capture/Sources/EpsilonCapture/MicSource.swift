@@ -150,6 +150,9 @@ final class MicSource {
                 granted = ok
                 semaphore.signal()
             }
+            // No timeout: this blocks the command queue for as long as the TCC
+            // dialog is up, so a `stop`/`stopAll` queues behind it; only the
+            // 2 s `_exit` deadline in main.swift ends a quit meanwhile.
             semaphore.wait()
             if !granted { throw CaptureError.permissionDenied("microphone") }
         default:
