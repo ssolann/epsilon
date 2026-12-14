@@ -103,4 +103,6 @@ its 64 MB and ~15 % of one core (Apple voice processing + ScreenCaptureKit
 audio + resampling) come from `ps` sampled every 5 s. `SystemAudioDump` was
 likewise invisible to the before run, so the sidecar column is an addition the
 baseline never counted. Peak RSS is unchanged because it is the whisper warm-up
-spike, not capture.
+spike, not capture. Tab:header peaked at 220 MB in the after run (avg 100 MB vs
+93 MB before), an unrelated spike in the header renderer, which capture never
+touches, so it is not attributed to the sidecar.

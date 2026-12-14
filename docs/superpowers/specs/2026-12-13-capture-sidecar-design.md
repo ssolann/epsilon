@@ -1,6 +1,7 @@
 # Native capture sidecar for macOS (`epsilon-capture`)
 
-Date: 2026-12-13. Status: approved design, not yet implemented.
+Date: 2026-12-13. Status: implemented (commits 5e30523..HEAD, 2026-12-13).
+This document describes the code as built.
 
 Context: `docs/perf/README.md`. After the lazy feature windows landed, the
 remaining Electron cost is the Chromium floor plus the capture path. On macOS
@@ -31,7 +32,7 @@ module). One Swift binary replaces all three.
 | D2 | Old macOS paths are deleted, not kept as a fallback. | One path to test. macOS 11 to 13 are out of Apple's support window. |
 | D3 | Source under `native/capture`, built binary committed to `src/ui/assets/epsilon-capture`. | `npm start` works without Xcode command line tools, as it does today with `SystemAudioDump`. |
 | D4 | Transport: child process over framed stdio, supervised by main. | Matches how `SystemAudioDump` runs today, dies with the app, no sockets or auth. A LaunchAgent that survives restarts is a later step. |
-| D5 | The sidecar process starts at the first Listen and stays alive idle until quit. | Starting SCStream and the audio engine is the slow part; the idle process is a few MB. |
+| D5 | The sidecar process starts at the first Listen or the first Ask snapshot and stays alive idle until quit. | Starting SCStream and the audio engine is the slow part; the idle process is a few MB. |
 
 ## Architecture
 
@@ -55,27 +56,52 @@ askService ── snapshot({height, quality, displayId}) ──▶ captureSideca
 ### `epsilon-capture` (Swift package, `native/capture`)
 
 - `Package.swift`: tools 5.9, platform `.macOS(.v14)`, one executable target.
-- `main.swift`: reads stdin line by line, decodes one JSON command per line,
-  dispatches on a serial queue, writes frames to stdout through a single
-  locked writer. Exits on stdin EOF or SIGTERM after stopping sources.
+- `main.swift`: reads stdin line by line on a reader thread, decodes one JSON
+  command per line, writes frames to stdout through a single locked writer.
+  `ping` and `snapshot` are answered on the reader thread itself; `start` and
+  `stop` go to the serial command queue, so a `start` blocked for seconds
+  behind a permission dialog cannot starve the heartbeat or a snapshot. Emits
+  `ready` once at startup. On stdin EOF or SIGTERM it stops the sources on the
+  command queue and exits, with a hard `_exit(0)` 2 s later in case that queue
+  is still blocked.
 - `Framing.swift`: `writeFrame(type, payload)` = 1 byte type, 4 bytes
   big-endian length, payload. Flushes per frame.
-- `SystemAudioSource.swift`: `SCStream` with `capturesAudio = true`, video
-  disabled (minimum width and height, `minimumFrameInterval` max), content
-  filter is the display with the app's own windows excluded. Sample buffers go
-  to the resampler.
+- `SystemAudioSource.swift`: `SCStream` with `capturesAudio = true` and
+  `excludesCurrentProcessAudio`, video disabled (2x2, `minimumFrameInterval`
+  1 s), content filter is the first display with the parent app's windows
+  excluded. SCK is asked for 24 kHz mono directly, so the resampler mostly
+  reframes. The open is bounded by 10 s and the stop by 3 s; an open that
+  completes after the timeout stops its stream instead of leaking it. Sample
+  buffers are checked against the current stream (`stream === self.stream`,
+  an unlocked pointer compare across queues: stale frames are dropped) before
+  they reach the resampler.
 - `MicSource.swift`: `AVAudioEngine` input node with
   `setVoiceProcessingEnabled(true)` so macOS performs echo cancellation and
-  noise suppression against whatever is playing. Tap on the input node, buffers
-  go to the resampler. Device changes (`AVAudioEngineConfigurationChange`)
-  restart the engine; failure to restart emits `device_lost`.
+  noise suppression against whatever is playing;
+  `voiceProcessingOtherAudioDuckingConfiguration` is set to advanced ducking
+  off, level `.min`, so other apps are not ducked to a whisper while Listen
+  runs. If the engine fails to start with voice processing on (seen with
+  AirPods on A2DP: ~8 s, then `kAUStartIO`), it retries once without echo
+  cancellation; the failure is remembered for 60 s so later starts skip
+  straight to the fallback, and a user `stop` clears it. The mic permission
+  prompt blocks the command queue until answered. Tap on the input node,
+  buffers go to the resampler. Device changes
+  (`AVAudioEngineConfigurationChange`) restart the engine; failure to restart
+  emits `device_lost` and a `state` event.
 - `Resampler.swift`: one `AVAudioConverter` per source to
   `Int16, 24 000 Hz, mono, interleaved`, accumulating into 2400-sample
-  (4800-byte) frames before writing. Partial frames are flushed on stop.
+  (4800-byte) frames before writing. Stereo input is averaged (hard-panned
+  system audio is not half lost); more than two channels keep channel 0. The
+  partial frame on stop is zero-padded to 4800 bytes and written, so every
+  frame on the wire is the same size.
 - `Snapshot.swift`: `SCScreenshotManager.captureImage` of the display whose
   `CGDirectDisplayID` was requested (Electron's `screen` API reports the same
-  id on macOS), scaled so the height matches the request, JPEG at the requested
-  quality via `CGImageDestination`.
+  id on macOS); an unknown or missing `displayId` falls back to the first
+  display with a log line, and an empty display list (the screen locked or
+  asleep) fails with `sck_failed "no display"`. The parent app's own windows
+  are excluded from the image. The height is clamped to
+  `[1, display pixel height]` before scaling, cursor hidden, JPEG at the
+  requested quality via `CGImageDestination`.
 
 Each source is independently startable and stoppable; `start` for a running
 source is a no-op, `stop` for a stopped one too.
@@ -98,48 +124,82 @@ stdout, framed: `type:u8, length:u32be, payload`.
 | `0x01` | system audio, PCM16 LE mono 24 kHz, 4800 bytes per frame |
 | `0x02` | mic audio, same format |
 | `0x03` | `id:u32be` followed by JPEG bytes |
-| `0x10` | UTF-8 JSON event: `{event:'ready'}` once at startup, `{event:'state', system:bool, mic:bool}`, `{event:'pong'}`, `{event:'error', code, source?, message}` |
+| `0x10` | UTF-8 JSON event: `{event:'ready'}` once at startup, `{event:'state', system:bool, mic:bool}`, `{event:'pong'}`, `{event:'error', code, source?, id?, message}` |
 
 Error codes: `permission_denied` (TCC refused screen or mic), `device_lost`
 (input device disappeared and the engine could not restart), `sck_failed`
-(SCStream start or runtime failure), `bad_command` (unparseable line, the line
-is skipped). stderr carries human log lines only.
+(SCStream start or runtime failure, snapshot failure), `bad_command`
+(unparseable line, unknown command or source; the line is skipped). `source`
+is `mic`, `system` or `snapshot`; an error that answers a snapshot also
+carries the request's `id`, and the supervisor rejects that snapshot promise
+at once with `err.code` set instead of waiting for its timeout. stderr carries
+human log lines only.
 
 ### `captureSidecar.js` (`src/features/listen/capture/`)
 
 One module-level instance, an `EventEmitter`:
 
 - `start(sources)`, `stop(sources)`, `snapshot({ displayId, height, quality })`
-  returning `Promise<{ jpeg: Buffer }>` with a 3 s timeout, `ping()`, `shutdown()`.
+  returning `Promise<{ jpeg: Buffer }>` with a 3 s timeout, `ping()`,
+  `waitForReady(timeoutMs = 5000)` resolving `true` once the binary has said
+  `ready` and `false` on timeout or give-up, `shutdown()`, and the read-only
+  `getState()`, `isRunning()`, `wantedSources()`. `start` filters its argument
+  to `KNOWN_SOURCES = ['system', 'mic']` and logs the rest; nothing known
+  means no spawn.
 - Events: `system-audio (Buffer)`, `mic-audio (Buffer)`, `event (object)`,
   `state ({ running, system, mic, reconnecting })`.
 - Spawns `src/ui/assets/epsilon-capture` (or `app.asar.unpacked/...` when
   packaged) on first use. Parses stdout with a streaming frame parser that
   handles frames split across chunks and several frames per chunk. A header
-  with an impossible length (over 16 MiB) means the stream is desynced: the
-  child is killed and respawned.
-- Heartbeat: `ping` every 2 s; no `pong` for 6 s counts as a crash.
+  with an unknown frame type or an impossible length (over 16 MiB) means the
+  stream is desynced: the child is killed and respawned.
+- Heartbeat: `ping` every 2 s; 6 s without a `pong` counts as a crash. The
+  deadline is armed when the child says `ready` (or first pongs), not at
+  spawn, so a first launch slowed by a Gatekeeper/XProtect scan is not
+  SIGKILLed before it can answer; `waitForReady`'s 5 s bounds the
+  user-visible wait meanwhile.
 - Respawn with backoff 0.5 s, 1 s, 2 s, then 2 s; give up after 5 respawns in
-  one minute and emit `state { running: false }`. After a respawn the last
-  requested `start` is re-sent so a meeting resumes.
-- `shutdown()` sends `stop` for everything and SIGTERM. It is called from
-  `before-quit` and from a `process.on('exit')` hook, as `whisperService` does.
+  one minute, emit `state { running: false, reconnecting: false }` and then a
+  `gave_up` event. Every spawn re-sends the wanted sources so a meeting
+  resumes. A user `start` resets the backoff budget.
+- Per-source retry: a wanted source the binary reports as not running (the
+  user clicked Stop on the screen-recording indicator, the display was
+  unplugged, the mic vanished) is re-started after 1 s, at most 5 times a
+  minute; the sixth emits `source_failed { source }` and the source is left
+  alone for a 60 s cooldown, after which the next dead report retries with a
+  fresh budget. A `permission_denied` error for a source blocks its retry
+  until the next user `start`.
+- `shutdown()` sends `stop` for everything, ends stdin and SIGTERMs. It is
+  called from `before-quit` (`src/index.js`) and from a `process.on('exit')`
+  hook, as `whisperService` does.
 
 ### Changes to existing code
 
-- `sttService.startMacOSAudioCapture`: calls `captureSidecar.start(['system','mic'])`
-  and subscribes `system-audio` to the 'their' session and `mic-audio` to the
-  'my' session through `buildAudioPayload(provider, chunk, PCM_MIME_TYPE)`.
-  `stopMacOSAudioCapture` unsubscribes and calls `stop`. Deleted:
-  `killExistingSystemAudioDump`, the `SystemAudioDump` spawn, stereo to mono
-  conversion, and the `system-audio-data` echo feed to the renderer on macOS.
+- `sttService.startMacOSAudioCapture`: subscribes `system-audio` to the
+  'their' session and `mic-audio` to the 'my' session through
+  `buildAudioPayload(provider, chunk, PCM_MIME_TYPE)` (the provider is read per
+  frame, since `renewSessions` can change it), calls
+  `captureSidecar.start(['system','mic'])`, then awaits `waitForReady()`.
+  It returns `false`, after detaching and sending `stop`, when the binary is
+  not ready within 5 s or was already detached meanwhile (a Stop or a
+  permission failure during the wait). `stopMacOSAudioCapture` unsubscribes
+  and calls `stop`. Deleted: `killExistingSystemAudioDump`, the
+  `SystemAudioDump` spawn, stereo to mono conversion, and the
+  `system-audio-data` echo feed to the renderer on macOS.
+- `listenService.handleStartMacosAudio` (the `listen:startMacosSystemAudio`
+  IPC): on a `false` from `startMacOSAudioCapture` it closes the session via
+  `failSession('Audio capture failed to start')` without holding up the IPC
+  reply, and answers `{ success: false, error: 'capture sidecar failed to
+  start' }`.
 - `listenService`: a `gave_up` event (the supervisor stopped respawning), a
   `source_failed` event while macOS audio is running (the supervisor stopped
   retrying it for now; it re-arms after 60 s), and an `error` event with
-  `permission_denied` for `mic` or `system` all close the session and answer
-  the header with `listen:changeSessionResult { success: false, closed: true,
-  error }`, at most once per session; a Stop click that arrives during that
-  close is ignored, the failure's answer settles the header. The mapping is
+  `permission_denied` for `mic` or `system` all go through
+  `failSession(error)`, which closes the session, tells the listen window
+  `session-state-changed { isActive: false }` and answers the header with
+  `listen:changeSessionResult { success: false, closed: true, error }`, at
+  most once per session; a Stop click that arrives during that close is
+  ignored, the failure's answer settles the header. The mapping is
   `captureFailure.js` (`captureFailureReason(ev, { audioRunning })`). A
   `snapshot` permission denial is askService's business (system audio needs the
   same Screen Recording grant, so a denial during a session arrives as
@@ -149,9 +209,11 @@ One module-level instance, an `EventEmitter`:
   transient status is shown.
 - `askService.captureScreenshot` on macOS: `captureSidecar.snapshot({ displayId,
   height: 384, quality: 80 })` where `displayId` is the display nearest the
-  header window; returns the same `{ success, base64, width, height }` shape.
-  The `screencapture` branch and `sharp` are deleted; the non-macOS
-  `desktopCapturer` branch is unchanged.
+  header window; returns `{ success, base64, width: null, height }` with
+  `height` the requested value (the sidecar does not report the image size and
+  only `base64` is consumed). The first Ask snapshot spawns the sidecar if
+  Listen has not. The `screencapture` branch and `sharp` are deleted; the
+  non-macOS `desktopCapturer` branch is unchanged.
 - `listenCapture.js` (renderer): on macOS `startCapture` calls
   `window.api.listenCapture.startMacosSystemAudio()` and returns; `stopCapture`
   calls the stop IPC. No getUserMedia, worklet or AEC on macOS. The Windows and
@@ -189,8 +251,12 @@ vitest, no Electron:
 - Supervisor with a stubbed `child_process.spawn` (the pattern in
   `test/whisperServer.test.mjs`): respawn backoff sequence, give-up after 5 in
   a minute, last `start` re-sent after respawn, heartbeat timeout counts as a
-  crash, `snapshot` resolves on the matching id and rejects after 3 s,
-  `shutdown` sends `stop` then SIGTERM.
+  crash but only once `ready` arrived, per-source retry and its budget,
+  `snapshot` resolves on the matching id, rejects after 3 s or at once on an
+  `error` carrying its id, `shutdown` sends `stop` then SIGTERM.
+- `listenService` with `electron` and the model-state store seeded into the
+  CJS cache (`test/listenServiceCapture.test.mjs`): a start that never becomes
+  ready answers the IPC and closes the session once; no session, no close.
 - Routing: with fake `my` and `their` sessions, a `system-audio` frame reaches
   only `their.sendRealtimeInput` and a `mic-audio` frame only `my`, both
   wrapped by `buildAudioPayload` for the configured provider.
@@ -206,10 +272,23 @@ Acceptance:
    a 10-minute session.
 2. The live Listen check through the log: both `Me` and `Them` transcribe.
 3. Once with headphones and once on speakers, Them audio is not transcribed as
-   Me (voice-processing echo cancellation holds).
+   Me (voice-processing echo cancellation holds). Note: the fallback path in
+   `MicSource` (voice processing failed to start, retried without it) has no
+   echo cancellation; it is taken on headphones, where there is no speaker
+   leak to cancel.
 4. Ask returns a screenshot of the display the header is on, 384 px high.
 5. `npm run perf -- --scenarios cycle` still passes, and quitting the app
    leaves no `epsilon-capture` process behind.
+
+## Observations
+
+- ScreenCaptureKit audio captures the output of GUI applications only: sound
+  from a CLI process (`say`, `afplay`) does not reach the system source. A
+  smoke test needs a playing app, not a terminal command.
+- The sidecar costs about 64 MB and ~15 % of one core during a session (Apple
+  voice processing + ScreenCaptureKit audio + resampling). It is not an
+  Electron process, so `getAppMetrics()` and the perf harness's Electron
+  columns do not see it; `docs/perf/README.md` samples it with `ps`.
 
 ## Out of scope
 
