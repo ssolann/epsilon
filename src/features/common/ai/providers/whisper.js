@@ -14,7 +14,7 @@ if (typeof window === 'undefined') {
     EventEmitter = DummyEventEmitter;
 }
 
-// Audio reaches us from the renderer / SystemAudioDump at 24 kHz. whisper.cpp
+// Audio reaches us from the renderer / capture sidecar at 24 kHz. whisper.cpp
 // wants 16 kHz, so every session resamples on ingest and the WAV it ships is
 // honestly labelled 16 kHz (it used to carry 24 kHz samples under a 16 kHz
 // header, which played 1.5x slow and cost 1.5x the compute).

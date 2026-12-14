@@ -26,9 +26,7 @@ extraResources:
       to: out
 
 asarUnpack:
-    - "src/ui/assets/SystemAudioDump"
-    - "**/node_modules/sharp/**/*"
-    - "**/node_modules/@img/**/*"
+    - "src/ui/assets/epsilon-capture"
 
 # Windows configuration
 win:
@@ -62,7 +60,7 @@ mac:
     # Path to the .icns icon file
     icon: src/ui/assets/logo.icns
     # Minimum macOS version (supports both Intel and Apple Silicon)
-    minimumSystemVersion: '11.0'
+    minimumSystemVersion: '14.0'
     hardenedRuntime: true
     entitlements: entitlements.plist
     entitlementsInherit: entitlements.plist

@@ -271,6 +271,13 @@ app.on('before-quit', async (event) => {
         } catch (whisperError) {
             console.warn('[Shutdown] whisper-server stop failed:', whisperError.message);
         }
+
+        // 1c. The native capture sidecar: stop sources and SIGTERM it.
+        try {
+            require('./features/listen/capture/captureSidecar').getCaptureSidecar().shutdown();
+        } catch (captureError) {
+            console.warn('[Shutdown] capture sidecar stop failed:', captureError.message);
+        }
         
         // 2. End all active sessions (database operations) - with error handling
         try {
