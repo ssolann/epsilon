@@ -158,6 +158,60 @@ describe('captureSidecar', () => {
         expect(first.kill).toHaveBeenCalled();
     });
 
+    it('kills a child that has said nothing for 30 s, once, and respawns it', async () => {
+        const log = vi.fn();
+        const h = harness({ log });
+        await h.sidecar.start(['mic']);
+        const first = h.child();
+        vi.advanceTimersByTime(29999);
+        expect(first.kill).not.toHaveBeenCalled();
+        vi.advanceTimersByTime(1);
+        expect(first.kill).toHaveBeenCalledTimes(1);
+        expect(first.kill).toHaveBeenCalledWith('SIGKILL');
+        expect(log).toHaveBeenCalledWith('no ready in', 30000, 'ms, treating as crashed');
+        vi.advanceTimersByTime(500);
+        expect(h.children).toHaveLength(2);
+        expect(h.child().commands()[0]).toEqual({ cmd: 'start', sources: ['mic'] });
+        // The replacement gets its own deadline; ready disarms it (and the
+        // pong deadline it arms is answered).
+        const second = h.child();
+        second.emitEvent({ event: 'ready' });
+        for (let i = 0; i < 15; i++) { second.emitEvent({ event: 'pong' }); vi.advanceTimersByTime(2000); }
+        expect(first.kill).toHaveBeenCalledTimes(1);
+        expect(second.kill).not.toHaveBeenCalled();
+        expect(h.children).toHaveLength(2);
+    });
+
+    it('ready at 10 s disarms the 30 s deadline', async () => {
+        const h = harness();
+        await h.sidecar.start(['mic']);
+        const first = h.child();
+        vi.advanceTimersByTime(10000);
+        first.emitEvent({ event: 'ready' });
+        // Only the ping interval is left.
+        expect(vi.getTimerCount()).toBe(1);
+        for (let i = 0; i < 20; i++) { first.emitEvent({ event: 'pong' }); vi.advanceTimersByTime(2000); }
+        expect(first.kill).not.toHaveBeenCalled();
+        expect(h.children).toHaveLength(1);
+    });
+
+    it('stop of every source before ready still clears the wedged child, and the next start spawns fresh', async () => {
+        const h = harness();
+        await h.sidecar.start(['mic']);
+        const first = h.child();
+        vi.advanceTimersByTime(5000);
+        h.sidecar.stop(['mic']);
+        expect(h.sidecar.isRunning()).toBe(true);
+        vi.advanceTimersByTime(25000);
+        expect(first.kill).toHaveBeenCalledTimes(1);
+        expect(h.sidecar.isRunning()).toBe(false);
+        expect(h.children).toHaveLength(1);
+        expect(vi.getTimerCount()).toBe(0);
+        await h.sidecar.start(['mic']);
+        expect(h.children).toHaveLength(2);
+        expect(h.child().commands()).toEqual([{ cmd: 'start', sources: ['mic'] }]);
+    });
+
     it('ignores unknown sources: they are logged, not sent, and alone they spawn nothing', async () => {
         const log = vi.fn();
         const h = harness({ log });

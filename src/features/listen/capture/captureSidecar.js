@@ -11,6 +11,7 @@ const { FrameParser, FRAME } = require('./frames');
 
 const PING_INTERVAL_MS = 2000;
 const PONG_TIMEOUT_MS = 6000;
+const READY_KILL_MS = 30000;
 const SNAPSHOT_TIMEOUT_MS = 3000;
 const BACKOFF_MS = [500, 1000, 2000];
 const MAX_RESPAWNS_PER_MINUTE = 5;
@@ -48,6 +49,7 @@ function createCaptureSidecar(opts = {}) {
     let nextSnapshotId = 1;
     let pingTimer = null;
     let lastPong = null;             // clock of the last pong (or ready); null until the child has said ready
+    let readyTimer = null;           // kills a child that never says ready
     let respawnTimer = null;
     let respawnTimes = [];           // timestamps of recent respawns
     let sourceRetryTimer = null;     // pending re-start of sources the binary reported dead
@@ -72,15 +74,29 @@ function createCaptureSidecar(opts = {}) {
 
     const stopHeartbeat = () => {
         if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+        if (readyTimer) { clearTimeout(readyTimer); readyTimer = null; }
         lastPong = null;
+    };
+
+    const armPongDeadline = () => {
+        lastPong = Date.now();
+        if (readyTimer) { clearTimeout(readyTimer); readyTimer = null; }
     };
 
     // The pong deadline is armed at `ready` (or the first pong), not at spawn:
     // a first launch slowed by a Gatekeeper/XProtect scan must not be SIGKILLed
     // before it has had a chance to answer. `waitForReady`'s own timeout bounds
-    // the user-visible wait meanwhile.
+    // the user-visible wait meanwhile. A child that has still said nothing
+    // after 30 s is wedged, not slow: it is killed so it does not hold the
+    // slot (every later start or snapshot would otherwise fail until quit).
     const startHeartbeat = () => {
         stopHeartbeat();
+        readyTimer = setTimeout(() => {
+            readyTimer = null;
+            if (lastPong !== null) return;
+            log('no ready in', READY_KILL_MS, 'ms, treating as crashed');
+            killChild();
+        }, READY_KILL_MS);
         pingTimer = setInterval(() => {
             if (lastPong !== null && Date.now() - lastPong >= PONG_TIMEOUT_MS) {
                 log('no pong for', PONG_TIMEOUT_MS, 'ms, treating as crashed');
@@ -172,11 +188,11 @@ function createCaptureSidecar(opts = {}) {
     const onEvent = (ev) => {
         if (!ev) return;
         if (ev.event === 'pong') {
-            lastPong = Date.now();
+            armPongDeadline();
             return;
         }
         if (ev.event === 'ready') {
-            lastPong = Date.now();
+            armPongDeadline();
             setState({ running: true, reconnecting: false });
             return;
         }

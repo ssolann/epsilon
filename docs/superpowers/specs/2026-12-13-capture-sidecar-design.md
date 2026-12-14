@@ -157,7 +157,10 @@ One module-level instance, an `EventEmitter`:
   deadline is armed when the child says `ready` (or first pongs), not at
   spawn, so a first launch slowed by a Gatekeeper/XProtect scan is not
   SIGKILLed before it can answer; `waitForReady`'s 5 s bounds the
-  user-visible wait meanwhile.
+  user-visible wait meanwhile. A child that has said nothing 30 s after spawn
+  is SIGKILLed and goes through the same respawn path (backoff if still
+  wanted, otherwise cleared so the next start spawns fresh), so a wedged
+  launch does not hold the slot until quit.
 - Respawn with backoff 0.5 s, 1 s, 2 s, then 2 s; give up after 5 respawns in
   one minute, emit `state { running: false, reconnecting: false }` and then a
   `gave_up` event. Every spawn re-sends the wanted sources so a meeting
