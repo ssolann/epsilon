@@ -75,3 +75,32 @@ active since its renderer runs the audio capture.
 First open of a feature window costs ~100-150 ms (preferences, palette) to
 ~500 ms (listen); a reopen inside 30 s is instant. What is left is the Chromium
 floor: main 125 MB, header renderer 76 MB, GPU 59 MB, network service 34 MB.
+
+## Capture sidecar, 2026-12-13 (`after-sidecar-meeting.json`)
+
+System audio, mic and screenshots now come from `epsilon-capture`
+(`native/capture`), a Swift binary supervised by the main process. The listen
+renderer no longer runs getUserMedia, the AudioWorklet or the WASM AEC on
+macOS; `SystemAudioDump` and `sharp` are gone. Before = commit 5e30523 in a
+scratch worktree, after = commit 100b4ca, both 5-minute Listen sessions with
+speech and a playing video, dev build, darwin-arm64.
+
+| scenario | before | after |
+|---|---|---|
+| meeting RSS peak | 566 MB | 563 MB |
+| meeting RSS avg | 455 MB | 351 MB |
+| meeting CPU avg | 5.7 % | 1.8 % |
+| meeting cold start | 1139 ms | 800 ms |
+| Tab:listen RSS avg | 107 MB | 87 MB |
+| Utility:Audio Service + Video Capture | 58 MB | gone |
+| epsilon-capture RSS (ps, avg / peak) | n/a | 64 / 70 MB |
+| epsilon-capture CPU (ps, lifetime avg) | n/a | 15 % |
+| app.asar.unpacked | 28 MB | 12 MB (native modules only) |
+
+Reading: Electron's own share drops by ~100 MB average and ~4 points of CPU.
+The sidecar is not an Electron process, so `getAppMetrics()` does not see it;
+its 64 MB and ~15 % of one core (Apple voice processing + ScreenCaptureKit
+audio + resampling) come from `ps` sampled every 5 s. `SystemAudioDump` was
+likewise invisible to the before run, so the sidecar column is an addition the
+baseline never counted. Peak RSS is unchanged because it is the whisper warm-up
+spike, not capture.
