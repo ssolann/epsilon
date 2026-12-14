@@ -40,6 +40,12 @@ final class MicSource {
         } else {
             do {
                 try input.setVoiceProcessingEnabled(true)
+                // Voice processing ducks every other app's output by default
+                // ("voice chat" mode): a playing video drops to a whisper the
+                // moment Listen starts. Keep the echo canceller, minimise the
+                // ducking. Only valid while voice processing is on.
+                input.voiceProcessingOtherAudioDuckingConfiguration =
+                    AVAudioVoiceProcessingOtherAudioDuckingConfiguration(enableAdvancedDucking: false, duckingLevel: .min)
                 vpio = true
             } catch {
                 log("mic: voice processing unavailable (\(error)); continuing without it")
