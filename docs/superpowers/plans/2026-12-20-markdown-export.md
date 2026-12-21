@@ -10,7 +10,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-20-markdown-export-design.md`. Read it first.
 
-**Rehearsed:** On 2026-12-20 every task below was run in order on a copy of the working tree. Each test failed as stated before its change and passed after it; the full suite then passed (42 files, 419 tests) and the renderer built. The "Expected" lines are from that run. If you see something else, the tree has changed since: read before you continue.
+**Rehearsed:** On 2026-12-20 every task below was run in order on a copy of the working tree. Each test failed as stated before its change and passed after it; the full suite then passed (42 files, 422 tests) and the renderer built. The "Expected" lines are from that run. If you see something else, the tree has changed since: read before you continue.
 
 **Conventions for this repo:**
 - Tests are `test/*.test.mjs`, run with `npx vitest run <file>`. They load CommonJS modules with `createRequire` and replace a module by seeding `require.cache` before requiring the module under test (the pattern is in `test/listenServiceCapture.test.mjs`). Vitest runs each file in its own process, so a seeded cache never leaks. Real `electron` and real `better-sqlite3` cannot load under vitest (`better-sqlite3` here is built for Electron's ABI), so tests stub both.
@@ -33,7 +33,7 @@ Created:
 | `src/features/listen/stt/turnClock.js` | When each speaker's current turn started and when it last produced text. Pure. |
 | `src/features/export/sessionMarkdown.js` | Stored rows to a Markdown document, a display title and a file name; reads the front matter of a file it wrote. Pure: no Electron, no filesystem, no clock of its own. |
 | `src/features/export/exportFiles.js` | Chooses the target path, writes atomically, probes a folder, one piece of work per folder at a time. Node's `fs`, `path` and `crypto` only. |
-| `src/features/export/exportService.js` | Loads a session's rows, renders them, and copies, writes or auto-exports the result. Records the last automatic export. |
+| `src/features/export/exportService.js` | Loads a session's rows, renders them, and copies, writes or auto-exports the result. A manual export waits at most 5 seconds for the folder. Records the last automatic export. |
 | `src/features/shortcuts/paletteFeedback.js` | The line the palette shows after a command that reports back. Pure; loaded by the renderer bundle and by tests. |
 | `src/features/settings/exportCopy.js` | The "Last export" line on the General page. Pure; loaded by the renderer bundle and by tests. |
 | `test/turnClock.test.mjs`, `test/sttTurnTiming.test.mjs`, `test/exportRepositories.test.mjs`, `test/sessionMarkdown.test.mjs`, `test/exportFiles.test.mjs`, `test/exportService.test.mjs`, `test/listenServiceFinish.test.mjs`, `test/summaryLateResult.test.mjs`, `test/shortcutsRunAction.test.mjs`, `test/paletteFeedback.test.mjs`, `test/exportSettings.test.mjs`, `test/exportCopy.test.mjs` | One test file per unit above, plus the changed behaviour of `sttService`, the repositories, `listenService`, `summaryService`, `shortcutsService` and `settingsService`. |
@@ -2251,6 +2251,8 @@ This module must not require `listenService`: `listenService` requires it when a
 
 Two rules about what the user reads. A failure is shown as a few words, never as a system error's own message, because that message holds the full path of the user's folder and is long. And `autoExport` records how a write ended only once it has something to write: a database that is closing, or an empty session, leaves the last result on the preferences page as it is. If an older export ends late because its volume hung, it does not replace the result of an export that started after it.
 
+A volume that has stopped answering never settles a write. The automatic export is capped by its caller (Task 7). The manual one is capped here: `exportCurrentSession` waits 5 seconds for the write, then reports that the folder is not answering, so the palette always gets a line to show. The write is not cancelled; if the volume comes back, the file is written.
+
 - [ ] **Step 1: Write the failing test**
 
 ```js
@@ -2308,6 +2310,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
     fs.rmSync(dir, { recursive: true, force: true });
 });
@@ -2418,6 +2421,32 @@ describe('exportCurrentSession', () => {
     it('says so when the session is empty', async () => {
         sttRepository.getAllTranscriptsBySessionId.mockReturnValue([]);
         expect(await exportService.exportCurrentSession('s1')).toEqual({ success: false, message: 'Nothing to export: this session is empty' });
+        expect(exported()).toHaveLength(0);
+    });
+
+    it('stops waiting after 5 seconds for a folder that does not answer', async () => {
+        vi.useFakeTimers();
+        vi.spyOn(require('fs/promises'), 'stat').mockReturnValue(new Promise(() => {}));
+        let result;
+        exportService.exportCurrentSession('s1').then(r => { result = r; });
+        await vi.advanceTimersByTimeAsync(4999);
+        expect(result).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(result).toEqual({ success: false, message: 'Export failed: the folder is not answering' });
+    });
+
+    it('says nothing more when the folder fails after the wait is over', async () => {
+        vi.useFakeTimers();
+        let failLate;
+        vi.spyOn(require('fs/promises'), 'stat').mockReturnValue(new Promise((resolve, reject) => { failLate = reject; }));
+        let result;
+        exportService.exportCurrentSession('s1').then(r => { result = r; });
+        await vi.advanceTimersByTimeAsync(5000);
+        expect(result).toEqual({ success: false, message: 'Export failed: the folder is not answering' });
+        // Vitest fails the run on an unhandled rejection, so this one must be heard and dropped.
+        failLate(Object.assign(new Error('EIO: i/o error'), { code: 'EIO' }));
+        await vi.advanceTimersByTimeAsync(0);
+        expect(result).toEqual({ success: false, message: 'Export failed: the folder is not answering' });
         expect(exported()).toHaveLength(0);
     });
 });
@@ -2557,6 +2586,24 @@ const FAILURES = new Map([
 
 const MAX_REASON_LENGTH = 120;
 
+// How long "Export session to folder" waits for the folder before it says so.
+const EXPORT_WAIT_MS = 5000;
+
+/**
+ * Waits for a write, but not for ever: a volume that has stopped answering
+ * never settles, and the palette is waiting for a line to show. The write
+ * cannot be cancelled. If it ends later the file is there after all; if it
+ * fails later, nobody is waiting to be told.
+ */
+function writeWithin(ms, write) {
+    let timer;
+    const late = new Promise((resolve, reject) => {
+        timer = setTimeout(() => reject(Object.assign(new Error('the export folder did not answer in time'), { code: 'ETIMEDOUT' })), ms);
+    });
+    // race() listens to both, so a write that fails after the wait is not an unhandled rejection.
+    return Promise.race([write, late]).finally(() => clearTimeout(timer));
+}
+
 /**
  * A failure as a few words for a one-line status. A system error's own
  * message is never shown: it holds the full path of the user's folder.
@@ -2632,7 +2679,7 @@ async function exportCurrentSession(liveSessionId) {
         const ready = await prepare(liveSessionId);
         if (ready.message) return { success: false, message: ready.message };
         if (!ready.settings.exportFolder) return { success: false, message: MESSAGES.noFolder };
-        const written = await writeExport(ready.settings.exportFolder, ready.fileName, ready.markdown, ready.id);
+        const written = await writeWithin(EXPORT_WAIT_MS, writeExport(ready.settings.exportFolder, ready.fileName, ready.markdown, ready.id));
         return { success: true, message: `Saved: ${path.basename(written.path)}`, path: written.path };
     } catch (error) {
         console.error('[Export] export failed:', error);
@@ -2698,7 +2745,7 @@ module.exports = { resolveSessionId, loadParts, copyCurrentSession, exportCurren
 - [ ] **Step 4: Run the test to verify it passes**
 
 Run: `npx vitest run test/exportService.test.mjs`
-Expected: PASS, `Tests  28 passed (28)`
+Expected: PASS, `Tests  30 passed (30)`
 
 - [ ] **Step 5: Commit**
 
@@ -3593,9 +3640,18 @@ describe('shortcutsService.runAction', () => {
         expect(exportService.exportCurrentSession).toHaveBeenCalledWith(null);
     });
 
-    it('reports plain success for an action whose handler returns nothing', async () => {
+    it('reports plain success when the handler returns nothing, or something that is not a result', async () => {
         expect(await shortcutsService.runAction('newChat')).toEqual({ success: true });
-        expect(askService.startNewChat).toHaveBeenCalledTimes(1);
+        askService.startNewChat.mockResolvedValueOnce(true);
+        expect(await shortcutsService.runAction('newChat')).toEqual({ success: true });
+        askService.startNewChat.mockResolvedValueOnce({ resumed: true });
+        expect(await shortcutsService.runAction('newChat')).toEqual({ success: true });
+        expect(askService.startNewChat).toHaveBeenCalledTimes(3);
+    });
+
+    it('hands back a failure that an action reports', async () => {
+        askService.startNewChat.mockResolvedValueOnce({ success: false, error: 'No model is configured' });
+        expect(await shortcutsService.runAction('newChat')).toEqual({ success: false, error: 'No model is configured' });
     });
 
     it('reports an unknown id and a handler that throws', async () => {
@@ -3634,9 +3690,25 @@ describe('shortcutsService: a palette-only command and global shortcuts', () => 
 - [ ] **Step 3: Run the test to verify it fails**
 
 Run: `npx vitest run test/shortcutsRunAction.test.mjs`
-Expected: FAIL, `Tests  3 failed | 3 passed (6)`. The two tests under `a palette-only command and global shortcuts` pass already: no handler exists yet. They are there to fail if the handlers are ever added to `getActionHandler`.
+Expected: FAIL, `Tests  4 failed | 3 passed (7)`. Three tests pass already. `reports plain success when the handler returns nothing…` does because `runAction` answers `{ success: true }` to everything today. The two under `a palette-only command and global shortcuts` do because no handler exists yet; they are there to fail if the handlers are ever added to `getActionHandler`.
 
 - [ ] **Step 4: Add the two handlers and return their result**
+
+In `src/features/shortcuts/shortcutsService.js`, find:
+
+```js
+     * Used both for global shortcut registration and for the command palette.
+     */
+```
+
+Replace with:
+
+```js
+     * Used both for global shortcut registration and for the command palette.
+     * Whatever has a case here can be given a global shortcut. A palette-only
+     * command belongs in getCommandHandler.
+     */
+```
 
 In `src/features/shortcuts/shortcutsService.js`, find:
 
@@ -3654,7 +3726,9 @@ Replace with:
      * out of getActionHandler on purpose: registerShortcuts gives a global
      * shortcut to every stored keybind that getActionHandler knows, and a
      * palette-only command must never get one. Both services are required
-     * here, not at the top: they load after this module.
+     * here, not at the top: exportService loads settingsService, which needs
+     * windowManager, and windowManager is still loading when it requires
+     * this module.
      */
     getCommandHandler(id) {
         switch (id) {
@@ -3699,7 +3773,7 @@ Replace with:
 - [ ] **Step 5: Run the test to verify it passes**
 
 Run: `npx vitest run test/shortcutsRunAction.test.mjs`
-Expected: PASS, `Tests  6 passed (6)`
+Expected: PASS, `Tests  7 passed (7)`
 
 - [ ] **Step 6: Stage only this task's lines, check, commit**
 
@@ -3726,7 +3800,7 @@ git commit -m "Shortcuts: run the two export commands and return what they repor
 - Modify: `src/ui/palette/PaletteView.js`
 - Test: `test/paletteFeedback.test.mjs`
 
-Today the palette closes first and runs the action second, so an action has nowhere to report. For an item with `feedback: true` it now runs the action first, replaces the list with one line for 1.2 seconds, then closes; any key closes it sooner. Other items behave exactly as before. The overlay has no toast, and a system notification would show on a shared screen, which is why the line lives in the palette.
+Today the palette closes first and runs the action second, so an action has nowhere to report. For an item with `feedback: true` it now runs the action first, replaces the list with one line for 1.2 seconds, then closes; any key closes it sooner. Other items behave exactly as before. When the keybinds change while the palette is open, a command's row is left as it is: a keybind stored under a command's id is never drawn as its key. The overlay has no toast, and a system notification would show on a shared screen, which is why the line lives in the palette.
 
 There is no DOM test harness in this repository, so `PaletteView.js` itself is covered by the build in Step 6 and the manual check in Task 13. The wording lives in a pure helper, which is tested.
 
@@ -3861,6 +3935,19 @@ Replace with:
         this._onLoad = (_event, items) => {
             this._clearNotice();
             this.items = Array.isArray(items) ? items : [];
+```
+
+In `src/ui/palette/PaletteView.js`, find:
+
+```js
+            this.items = this.items.map(item => ({ ...item, accelerator: keybinds[item.id] || item.accelerator }));
+```
+
+Replace with:
+
+```js
+            // A palette-only command (it carries `feedback`) never has a key, whatever is stored under its id.
+            this.items = this.items.map(item => ('feedback' in item ? item : { ...item, accelerator: keybinds[item.id] || item.accelerator }));
 ```
 
 In `src/ui/palette/PaletteView.js`, find:
@@ -4538,7 +4625,7 @@ git commit -m "Preferences: an Export section for the folder, auto-export and th
 - [ ] **Step 1: Run the full suite**
 
 Run: `npx vitest run`
-Expected: every file passes, with 12 more files and 160 more tests than the baseline from Task 0 (`Test Files  42 passed (42)`, `Tests  419 passed (419)` on 2026-12-20).
+Expected: every file passes, with 12 more files and 163 more tests than the baseline from Task 0 (`Test Files  42 passed (42)`, `Tests  422 passed (422)` on 2026-12-20).
 
 - [ ] **Step 2: Build the renderer**
 
