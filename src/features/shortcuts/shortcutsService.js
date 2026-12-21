@@ -152,6 +152,8 @@ class ShortcutsService {
     /**
      * Returns the closure that performs `action`, or null for an unknown id.
      * Used both for global shortcut registration and for the command palette.
+     * Whatever has a case here can be given a global shortcut. A palette-only
+     * command belongs in getCommandHandler.
      */
     getActionHandler(action) {
         const header = this.windowPool?.get('header');
@@ -254,7 +256,9 @@ class ShortcutsService {
      * out of getActionHandler on purpose: registerShortcuts gives a global
      * shortcut to every stored keybind that getActionHandler knows, and a
      * palette-only command must never get one. Both services are required
-     * here, not at the top: they load after this module.
+     * here, not at the top: exportService loads settingsService, which needs
+     * windowManager, and windowManager is still loading when it requires
+     * this module.
      */
     getCommandHandler(id) {
         switch (id) {

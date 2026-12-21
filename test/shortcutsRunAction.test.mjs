@@ -50,9 +50,18 @@ describe('shortcutsService.runAction', () => {
         expect(exportService.exportCurrentSession).toHaveBeenCalledWith(null);
     });
 
-    it('reports plain success for an action whose handler returns nothing', async () => {
+    it('reports plain success when the handler returns nothing, or something that is not a result', async () => {
         expect(await shortcutsService.runAction('newChat')).toEqual({ success: true });
-        expect(askService.startNewChat).toHaveBeenCalledTimes(1);
+        askService.startNewChat.mockResolvedValueOnce(true);
+        expect(await shortcutsService.runAction('newChat')).toEqual({ success: true });
+        askService.startNewChat.mockResolvedValueOnce({ resumed: true });
+        expect(await shortcutsService.runAction('newChat')).toEqual({ success: true });
+        expect(askService.startNewChat).toHaveBeenCalledTimes(3);
+    });
+
+    it('hands back a failure that an action reports', async () => {
+        askService.startNewChat.mockResolvedValueOnce({ success: false, error: 'No model is configured' });
+        expect(await shortcutsService.runAction('newChat')).toEqual({ success: false, error: 'No model is configured' });
     });
 
     it('reports an unknown id and a handler that throws', async () => {

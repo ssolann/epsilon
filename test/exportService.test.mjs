@@ -52,6 +52,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
     fs.rmSync(dir, { recursive: true, force: true });
 });
@@ -162,6 +163,32 @@ describe('exportCurrentSession', () => {
     it('says so when the session is empty', async () => {
         sttRepository.getAllTranscriptsBySessionId.mockReturnValue([]);
         expect(await exportService.exportCurrentSession('s1')).toEqual({ success: false, message: 'Nothing to export: this session is empty' });
+        expect(exported()).toHaveLength(0);
+    });
+
+    it('stops waiting after 5 seconds for a folder that does not answer', async () => {
+        vi.useFakeTimers();
+        vi.spyOn(require('fs/promises'), 'stat').mockReturnValue(new Promise(() => {}));
+        let result;
+        exportService.exportCurrentSession('s1').then(r => { result = r; });
+        await vi.advanceTimersByTimeAsync(4999);
+        expect(result).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(result).toEqual({ success: false, message: 'Export failed: the folder is not answering' });
+    });
+
+    it('says nothing more when the folder fails after the wait is over', async () => {
+        vi.useFakeTimers();
+        let failLate;
+        vi.spyOn(require('fs/promises'), 'stat').mockReturnValue(new Promise((resolve, reject) => { failLate = reject; }));
+        let result;
+        exportService.exportCurrentSession('s1').then(r => { result = r; });
+        await vi.advanceTimersByTimeAsync(5000);
+        expect(result).toEqual({ success: false, message: 'Export failed: the folder is not answering' });
+        // Vitest fails the run on an unhandled rejection, so this one must be heard and dropped.
+        failLate(Object.assign(new Error('EIO: i/o error'), { code: 'EIO' }));
+        await vi.advanceTimersByTimeAsync(0);
+        expect(result).toEqual({ success: false, message: 'Export failed: the folder is not answering' });
         expect(exported()).toHaveLength(0);
     });
 });

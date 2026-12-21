@@ -49,6 +49,24 @@ const FAILURES = new Map([
 
 const MAX_REASON_LENGTH = 120;
 
+// How long "Export session to folder" waits for the folder before it says so.
+const EXPORT_WAIT_MS = 5000;
+
+/**
+ * Waits for a write, but not for ever: a volume that has stopped answering
+ * never settles, and the palette is waiting for a line to show. The write
+ * cannot be cancelled. If it ends later the file is there after all; if it
+ * fails later, nobody is waiting to be told.
+ */
+function writeWithin(ms, write) {
+    let timer;
+    const late = new Promise((resolve, reject) => {
+        timer = setTimeout(() => reject(Object.assign(new Error('the export folder did not answer in time'), { code: 'ETIMEDOUT' })), ms);
+    });
+    // race() listens to both, so a write that fails after the wait is not an unhandled rejection.
+    return Promise.race([write, late]).finally(() => clearTimeout(timer));
+}
+
 /**
  * A failure as a few words for a one-line status. A system error's own
  * message is never shown: it holds the full path of the user's folder.
@@ -124,7 +142,7 @@ async function exportCurrentSession(liveSessionId) {
         const ready = await prepare(liveSessionId);
         if (ready.message) return { success: false, message: ready.message };
         if (!ready.settings.exportFolder) return { success: false, message: MESSAGES.noFolder };
-        const written = await writeExport(ready.settings.exportFolder, ready.fileName, ready.markdown, ready.id);
+        const written = await writeWithin(EXPORT_WAIT_MS, writeExport(ready.settings.exportFolder, ready.fileName, ready.markdown, ready.id));
         return { success: true, message: `Saved: ${path.basename(written.path)}`, path: written.path };
     } catch (error) {
         console.error('[Export] export failed:', error);
