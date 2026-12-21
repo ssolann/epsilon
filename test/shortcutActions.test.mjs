@@ -81,3 +81,38 @@ describe('filterActions', () => {
         expect(filterActions(items, 'move banana')).toEqual([]);
     });
 });
+
+describe('palette-only commands', () => {
+    const { PALETTE_COMMANDS, shortcutRows } = require('../src/features/shortcuts/actions');
+
+    it('are listed in the palette after the actions, with no accelerator', () => {
+        const items = paletteItems({ copySessionMarkdown: 'Cmd+Shift+M' });
+        const ids = items.map(i => i.id);
+        expect(ids.slice(-2)).toEqual(['copySessionMarkdown', 'exportSession']);
+        expect(items.find(i => i.id === 'copySessionMarkdown')).toEqual({
+            id: 'copySessionMarkdown', label: 'Copy session as Markdown', accelerator: '', feedback: true,
+        });
+        expect(items.find(i => i.id === 'exportSession').feedback).toBe(true);
+    });
+
+    it('get no global shortcut and no row in the shortcut editor', () => {
+        for (const platform of ['darwin', 'win32']) {
+            const defaults = defaultKeybinds(platform);
+            const rows = shortcutRows({}, platform).map(r => r.id);
+            for (const command of PALETTE_COMMANDS) {
+                expect(defaults).not.toHaveProperty(command.id);
+                expect(rows).not.toContain(command.id);
+            }
+        }
+    });
+
+    it('do not reuse an action id', () => {
+        const ids = [...ACTIONS, ...PALETTE_COMMANDS].map(a => a.id);
+        expect(new Set(ids).size).toBe(ids.length);
+    });
+
+    it('can be found by typing', () => {
+        expect(filterActions(paletteItems(), 'export').map(i => i.id)).toEqual(['exportSession']);
+        expect(filterActions(paletteItems(), 'markdown').map(i => i.id)).toEqual(['copySessionMarkdown']);
+    });
+});

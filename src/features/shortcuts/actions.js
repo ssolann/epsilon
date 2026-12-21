@@ -53,6 +53,23 @@ const LEGACY_DEFAULTS = [
     { id: 'toggleListen', mac: 'Cmd+L', win: 'Ctrl+L' },
 ];
 
+/**
+ * Commands that exist only in the palette. They have no accelerator, so they
+ * register no global shortcut and do not appear in the shortcut editor.
+ * `feedback: true` keeps the palette open to show what the command did.
+ *
+ * @typedef {object} PaletteCommand
+ * @property {string} id
+ * @property {string} label
+ * @property {boolean} [feedback=false]
+ */
+
+/** @type {PaletteCommand[]} */
+const PALETTE_COMMANDS = [
+    { id: 'copySessionMarkdown', label: 'Copy session as Markdown', feedback: true },
+    { id: 'exportSession',       label: 'Export session to folder', feedback: true },
+];
+
 function platformKey(platform) {
     return platform === 'darwin' ? 'mac' : 'win';
 }
@@ -118,9 +135,12 @@ function labelFor(id) {
  * @param {Record<string,string>} keybinds  id -> accelerator
  */
 function paletteItems(keybinds = {}) {
-    return ACTIONS
+    const actions = ACTIONS
         .filter(a => a.inPalette !== false)
         .map(a => ({ id: a.id, label: a.label, accelerator: keybinds[a.id] || '' }));
+    const commands = PALETTE_COMMANDS
+        .map(c => ({ id: c.id, label: c.label, accelerator: '', feedback: Boolean(c.feedback) }));
+    return [...actions, ...commands];
 }
 
 /**
@@ -136,4 +156,4 @@ function filterActions(items, query) {
     });
 }
 
-module.exports = { ACTIONS, CORE_ORDER, defaultKeybinds, migrateKeybinds, shortcutRows, labelFor, paletteItems, filterActions };
+module.exports = { ACTIONS, PALETTE_COMMANDS, CORE_ORDER, defaultKeybinds, migrateKeybinds, shortcutRows, labelFor, paletteItems, filterActions };
