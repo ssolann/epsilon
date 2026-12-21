@@ -1,0 +1,3514 @@
+# Markdown export Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** A listen session can leave Epsilon as one Markdown file (copied to the clipboard, written to an export folder on demand, or written there automatically when the session ends), with transcript turns stamped at the time they were spoken and a real session title.
+
+**Architecture:** A `TurnClock` inside `sttService` records when each speaker's turn started and ended, and two new columns on `transcripts` store those times in milliseconds. A pure renderer (`sessionMarkdown.js`) turns stored rows into a Markdown document and a file name; `exportFiles.js` writes it atomically and never replaces a note the user edited; `exportService.js` connects both to the clipboard, to two palette-only commands, and to an auto-export that `listenService.closeSession()` awaits for at most 3 seconds. Settings are three keys in the existing per-user settings object, edited from a new Export section on the General preferences page.
+
+**Tech Stack:** Node 20 / Electron 30 (CommonJS main process), better-sqlite3, Lit renderers bundled by esbuild (`node build.js`), vitest.
+
+**Spec:** `docs/superpowers/specs/2026-12-20-markdown-export-design.md`. Read it first.
+
+**Rehearsed:** On 2026-12-20 every task below was run in order on a copy of the working tree. Each test failed as stated before its change and passed after it; the full suite then passed (41 files, 360 tests) and the renderer built. The "Expected" lines are from that run. If you see something else, the tree has changed since: read before you continue.
+
+**Conventions for this repo:**
+- Tests are `test/*.test.mjs`, run with `npx vitest run <file>`. They load CommonJS modules with `createRequire` and replace a module by seeding `require.cache` before requiring the module under test (the pattern is in `test/listenServiceCapture.test.mjs`). Vitest runs each file in its own process, so a seeded cache never leaks. Real `electron` and real `better-sqlite3` cannot load under vitest (`better-sqlite3` here is built for Electron's ABI), so tests stub both.
+- Main-process code is CommonJS under `src/features`. Renderer code under `src/ui` is ES modules bundled by `node build.js`; it can `import { x } from '…/file.js'` from a plain CommonJS helper, as `GeneralPage.js` already does with `updateCopy.js`. The bundle in `public/build` is ignored by git.
+- Changes to existing files are given as a **Find** block and a **Replace with** block. Each Find occurs exactly once in the file at that point of the plan, indentation included. If it does not match exactly once, stop and read the file. Do not adapt the edit by guesswork.
+- Never pipe the app's stdout (`| head`): it throws EPIPE and the app shows a crash dialog. Launch it to a log file and read the log.
+- Commit messages are `Area: sentence`, with the trailer `Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>`. Every commit step gives the full command.
+- **The working tree holds the user's own uncommitted work. Never run `git stash`, `git add -A`, `git add .`, `git commit -a`, `git checkout -- <file>` or `git restore`.** Stage only the files a task names.
+- Three files this plan edits already carry uncommitted edits by the user (the `resumeChat` shortcut): `src/features/shortcuts/actions.js`, `src/features/shortcuts/shortcutsService.js` and `test/shortcutActions.test.mjs`. Tasks 8 and 9 stage only this plan's lines in them, with a snapshot recipe written out in those tasks. Before any other task first edits an existing file, run `git status --short -- <file>`. No output means `git add` is safe at the commit step. A line of output means the user has started editing that file since this plan was written: use the snapshot recipe from Task 8 for it.
+- Work in the main checkout: Tasks 8 and 9 apply on top of the user's uncommitted edits, which exist only there. Agree with the user which branch to commit on before Task 0 (the previous plan was committed straight to `main`). Do not push.
+
+---
+
+## File structure
+
+Created:
+
+| path | responsibility |
+|---|---|
+| `src/features/listen/stt/turnClock.js` | When each speaker's current turn started and when it last produced text. Pure. |
+| `src/features/export/sessionMarkdown.js` | Stored rows to a Markdown document, a display title and a file name; reads the front matter of a file it wrote. Pure: no Electron, no filesystem, no clock of its own. |
+| `src/features/export/exportFiles.js` | Chooses the target path, writes atomically, probes a folder. `fs` and `path` only. |
+| `src/features/export/exportService.js` | Loads a session's rows, renders them, and copies, writes or auto-exports the result. Records the last automatic export. |
+| `src/features/shortcuts/paletteFeedback.js` | The line the palette shows after a command that reports back. Pure; loaded by the renderer bundle and by tests. |
+| `src/features/settings/exportCopy.js` | The "Last export" line on the General page. Pure; loaded by the renderer bundle and by tests. |
+| `test/turnClock.test.mjs`, `test/sttTurnTiming.test.mjs`, `test/exportRepositories.test.mjs`, `test/sessionMarkdown.test.mjs`, `test/exportFiles.test.mjs`, `test/exportService.test.mjs`, `test/listenServiceFinish.test.mjs`, `test/shortcutsRunAction.test.mjs`, `test/paletteFeedback.test.mjs`, `test/exportSettings.test.mjs`, `test/exportCopy.test.mjs` | One test file per unit above, plus the changed behaviour of `sttService`, the repositories, `listenService`, `shortcutsService` and `settingsService`. |
+
+Modified:
+
+| path | change |
+|---|---|
+| `src/features/listen/stt/sttService.js` | Owns a `TurnClock`; every provider result goes through new `publishSttUpdate`; both flush methods pass the turn's times on; `closeSessions` flushes a pending turn instead of dropping it. |
+| `src/features/common/config/schema.js` | `transcripts` gains `started_at_ms` and `ended_at_ms`. |
+| `src/features/listen/stt/repositories/sqlite.repository.js`, `index.js` | `addTranscript` stores the turn times; turns are read back by turn start. |
+| `src/features/common/repositories/session/sqlite.repository.js`, `index.js` | New `getLatestListen`. |
+| `src/features/listen/listenService.js` | Passes turn times to the repository; `closeSession` waits for pending turn saves, then titles and auto-exports the session in new `finishSession`. |
+| `src/features/shortcuts/actions.js` | New `PALETTE_COMMANDS`; `paletteItems` lists them after the actions. |
+| `src/features/shortcuts/shortcutsService.js` | Handlers for the two commands; `runAction` returns what a handler reports. |
+| `src/ui/palette/PaletteView.js` | Shows a command's result for 1.2 s before closing. |
+| `src/features/settings/settingsService.js` | Three export defaults; `getExportSettings`, `setExportSettings`, `chooseExportFolder`. |
+| `src/bridge/featureBridge.js`, `src/preload.js` | Three IPC channels under `window.api.preferences`. |
+| `src/ui/preferences/GeneralPage.js` | Export section. |
+| `test/shortcutActions.test.mjs` | One appended `describe` for the palette-only commands. |
+
+Order matters: Task 6 needs the modules from Tasks 3 to 5, Task 7 needs Tasks 2, 4 and 6, Task 9 needs Tasks 6 and 7, Task 11 needs Task 5, and Task 12 needs Task 11.
+
+---
+
+### Task 0: Record the baseline and commit the design documents
+
+**Files:**
+- Commit: `docs/ANARLOG_BORROW_PLAN.md`, `docs/superpowers/specs/2026-12-20-markdown-export-design.md`, `docs/superpowers/plans/2026-12-20-markdown-export.md`
+
+- [ ] **Step 1: Run the suite and write down the totals**
+
+Run: `npx vitest run`
+Expected: every file passes. On 2026-12-20 the totals were `Test Files  30 passed (30)` and `Tests  259 passed (259)`, which includes the user's uncommitted tests. Note your two numbers: Task 13 expects 11 more files and 101 more tests.
+
+- [ ] **Step 2: Confirm what is uncommitted under `docs/`**
+
+Run: `git status --short docs/`
+Expected: the three files above as `??`, and ` M docs/superpowers/specs/2026-11-30-preferences-window-design.md`. That last one is the user's. Leave it alone.
+
+- [ ] **Step 3: Commit the three documents**
+
+```bash
+git add docs/ANARLOG_BORROW_PLAN.md docs/superpowers/specs/2026-12-20-markdown-export-design.md docs/superpowers/plans/2026-12-20-markdown-export.md
+git commit -m "Docs: anarlog borrow plan, Markdown export spec and plan" -m "Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>"
+```
+
+---
+
+### Task 1: Turn clock (`turnClock.js`)
+
+**Files:**
+- Create: `src/features/listen/stt/turnClock.js`
+- Test: `test/turnClock.test.mjs`
+
+- [ ] **Step 1: Write the failing test**
+
+```js
+import { describe, it, expect } from 'vitest';
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
+const { TurnClock } = require('../src/features/listen/stt/turnClock');
+
+describe('TurnClock', () => {
+    it('starts a turn at the first note and only moves the end after that', () => {
+        const clock = new TurnClock();
+        clock.note('Me', 1000);
+        clock.note('Me', 1400);
+        clock.note('Me', 2100);
+        expect(clock.take('Me', 5000)).toEqual({ startedAtMs: 1000, endedAtMs: 2100 });
+    });
+
+    it('take closes the turn, so the next note starts a new one', () => {
+        const clock = new TurnClock();
+        clock.note('Me', 1000);
+        clock.take('Me', 3000);
+        clock.note('Me', 9000);
+        expect(clock.take('Me', 9500)).toEqual({ startedAtMs: 9000, endedAtMs: 9000 });
+    });
+
+    it('keeps the two speakers apart', () => {
+        const clock = new TurnClock();
+        clock.note('Me', 1000);
+        clock.note('Them', 1200);
+        expect(clock.take('Me', 4000)).toEqual({ startedAtMs: 1000, endedAtMs: 1000 });
+        clock.note('Them', 1800);
+        expect(clock.take('Them', 4000)).toEqual({ startedAtMs: 1200, endedAtMs: 1800 });
+    });
+
+    it('returns now for both when nothing was noted', () => {
+        expect(new TurnClock().take('Me', 7000)).toEqual({ startedAtMs: 7000, endedAtMs: 7000 });
+    });
+});
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `npx vitest run test/turnClock.test.mjs`
+Expected: FAIL with `Error: Cannot find module '../src/features/listen/stt/turnClock'`
+
+- [ ] **Step 3: Write the implementation**
+
+```js
+/**
+ * When each speaker's current turn began and when it last produced text.
+ *
+ * Pure: the caller supplies the clock. A turn opens at the first `note` and
+ * closes at `take`, which is what the completion debounce calls when it
+ * decides the speaker has finished.
+ */
+class TurnClock {
+    constructor() {
+        this.turns = new Map();
+    }
+
+    /** `speaker` produced text at `nowMs`. The first call of a turn sets its start. */
+    note(speaker, nowMs) {
+        const turn = this.turns.get(speaker);
+        if (turn) turn.endedAtMs = nowMs;
+        else this.turns.set(speaker, { startedAtMs: nowMs, endedAtMs: nowMs });
+    }
+
+    /** Close `speaker`'s turn and return its times. With nothing noted, both are `nowMs`. */
+    take(speaker, nowMs) {
+        const turn = this.turns.get(speaker);
+        this.turns.delete(speaker);
+        return turn ? { ...turn } : { startedAtMs: nowMs, endedAtMs: nowMs };
+    }
+}
+
+module.exports = { TurnClock };
+```
+
+- [ ] **Step 4: Run the test to verify it passes**
+
+Run: `npx vitest run test/turnClock.test.mjs`
+Expected: PASS, `Tests  4 passed (4)`
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/features/listen/stt/turnClock.js test/turnClock.test.mjs
+git commit -m "Listen: a clock for when each speaker's turn started and ended" -m "Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>"
+```
+
+---
+
+### Task 2: `sttService` stamps turns and saves the last one at close
+
+**Files:**
+- Modify: `src/features/listen/stt/sttService.js`
+- Test: `test/sttTurnTiming.test.mjs`
+
+How it works today: the provider message handlers inside `initializeSttSessions` send an `stt-update` to the listen window for every partial and final result. Two seconds after a speaker's last result (`COMPLETION_DEBOUNCE_MS`), `flushMyCompletion` or `flushTheirCompletion` hands the whole turn to `onTranscriptionComplete`, and `listenService` saves it. Two problems follow. The saved time is the flush time, two seconds late and in whole seconds. And `closeSessions()` clears the debounce timers and the buffers without flushing, so whatever was said in the two seconds before Stop is never saved.
+
+- [ ] **Step 1: Write the failing test**
+
+```js
+// test/sttTurnTiming.test.mjs
+// sttService loads electron and the model-state store at require time and
+// looks up the listen window when it sends, so all three are seeded into the
+// CJS cache first. Vitest runs each file in its own forked process.
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
+
+const stub = (name, exports) => {
+    const id = require.resolve(name);
+    require.cache[id] = { id, filename: id, loaded: true, exports };
+};
+
+const listenWindow = { isDestroyed: () => false, webContents: { send: vi.fn() } };
+stub('electron', { BrowserWindow: { getAllWindows: () => [] } });
+stub('../src/features/common/services/modelStateService', { getCurrentModelInfo: async () => null });
+stub('../src/window/windowManager', { windowPool: new Map([['listen', listenWindow]]) });
+
+const SttService = require('../src/features/listen/stt/sttService');
+
+describe('SttService turn timing', () => {
+    let stt;
+    let completed;
+
+    beforeEach(() => {
+        vi.useFakeTimers();
+        vi.setSystemTime(1_000_000);
+        listenWindow.webContents.send.mockClear();
+        stt = new SttService();
+        stt.modelInfo = { provider: 'deepgram', model: 'nova-3' };
+        completed = vi.fn();
+        stt.setCallbacks({ onTranscriptionComplete: completed, onStatusUpdate: () => {} });
+    });
+
+    afterEach(() => { vi.useRealTimers(); });
+
+    it('still sends every update to the listen window', () => {
+        stt.publishSttUpdate({ speaker: 'Me', text: 'hel', isPartial: true });
+        expect(listenWindow.webContents.send).toHaveBeenCalledWith('stt-update', { speaker: 'Me', text: 'hel', isPartial: true });
+    });
+
+    it('reports a turn from its first update to its last, not to the debounce', () => {
+        stt.publishSttUpdate({ speaker: 'Me', text: 'hel', isPartial: true });
+        vi.setSystemTime(1_000_800);
+        stt.publishSttUpdate({ speaker: 'Me', text: 'hello', isPartial: true });
+        stt.debounceMyCompletion('hello');
+        vi.advanceTimersByTime(2000);
+        expect(completed).toHaveBeenCalledTimes(1);
+        expect(completed).toHaveBeenCalledWith('Me', 'hello', { startedAtMs: 1_000_000, endedAtMs: 1_000_800 });
+    });
+
+    it('the final update a flush sends does not start the next turn', () => {
+        stt.publishSttUpdate({ speaker: 'Them', text: 'one', isPartial: true });
+        stt.debounceTheirCompletion('one');
+        vi.advanceTimersByTime(2000);          // flush at 1_002_000
+        vi.setSystemTime(1_010_000);
+        stt.publishSttUpdate({ speaker: 'Them', text: 'two', isPartial: true });
+        stt.debounceTheirCompletion('two');
+        vi.advanceTimersByTime(2000);
+        expect(completed).toHaveBeenNthCalledWith(2, 'Them', 'two', { startedAtMs: 1_010_000, endedAtMs: 1_010_000 });
+    });
+
+    it('times the two speakers separately', () => {
+        stt.publishSttUpdate({ speaker: 'Me', text: 'a', isPartial: true });
+        vi.setSystemTime(1_000_300);
+        stt.publishSttUpdate({ speaker: 'Them', text: 'b', isPartial: true });
+        stt.debounceMyCompletion('a');
+        stt.debounceTheirCompletion('b');
+        vi.advanceTimersByTime(2000);
+        expect(completed).toHaveBeenCalledWith('Me', 'a', { startedAtMs: 1_000_000, endedAtMs: 1_000_000 });
+        expect(completed).toHaveBeenCalledWith('Them', 'b', { startedAtMs: 1_000_300, endedAtMs: 1_000_300 });
+    });
+
+    it('closing saves a turn that was still waiting on the debounce', async () => {
+        stt.publishSttUpdate({ speaker: 'Me', text: 'last words', isPartial: true });
+        stt.debounceMyCompletion('last words');
+        await stt.closeSessions();
+        expect(completed).toHaveBeenCalledWith('Me', 'last words', { startedAtMs: 1_000_000, endedAtMs: 1_000_000 });
+        vi.advanceTimersByTime(5000);
+        expect(completed).toHaveBeenCalledTimes(1);
+    });
+
+    it('closing saves an interim result that never became final', async () => {
+        stt.publishSttUpdate({ speaker: 'Them', text: 'and so', isPartial: true });
+        stt.theirCurrentUtterance = 'and so';
+        await stt.closeSessions();
+        expect(completed).toHaveBeenCalledWith('Them', 'and so', { startedAtMs: 1_000_000, endedAtMs: 1_000_000 });
+    });
+
+    it('closing with nothing buffered saves nothing', async () => {
+        await stt.closeSessions();
+        expect(completed).not.toHaveBeenCalled();
+    });
+});
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `npx vitest run test/sttTurnTiming.test.mjs`
+Expected: FAIL, `Tests  6 failed | 1 passed (7)`, with `TypeError: stt.publishSttUpdate is not a function`
+
+- [ ] **Step 3: Add the clock and `publishSttUpdate`**
+
+In `src/features/listen/stt/sttService.js`, find:
+
+```js
+const { toBuffer } = require('../../common/utils/pcm');
+```
+
+Replace with:
+
+```js
+const { toBuffer } = require('../../common/utils/pcm');
+const { TurnClock } = require('./turnClock');
+```
+
+In `src/features/listen/stt/sttService.js`, find:
+
+```js
+        // macOS capture sidecar routing (null while not attached)
+```
+
+Replace with:
+
+```js
+        // When each speaker's current turn started and last produced text
+        this.turnClock = new TurnClock();
+
+        // macOS capture sidecar routing (null while not attached)
+```
+
+In `src/features/listen/stt/sttService.js`, find:
+
+```js
+    flushMyCompletion() {
+```
+
+Replace with:
+
+```js
+    /**
+     * Every partial and final result from a provider goes to the renderer
+     * through here, so the turn clock sees when a turn starts and when it
+     * last produced text.
+     */
+    publishSttUpdate(payload) {
+        this.turnClock.note(payload.speaker, Date.now());
+        this.sendToRenderer('stt-update', payload);
+    }
+
+    flushMyCompletion() {
+```
+
+- [ ] **Step 4: Pass the turn's times from both flush methods**
+
+The `take` call goes after the early return, so a flush with nothing to say does not close a turn.
+
+In `src/features/listen/stt/sttService.js`, find:
+
+```js
+        const finalText = (this.myCompletionBuffer + this.myCurrentUtterance).trim();
+        if (!this.modelInfo || !finalText) return;
+```
+
+Replace with:
+
+```js
+        const finalText = (this.myCompletionBuffer + this.myCurrentUtterance).trim();
+        if (!this.modelInfo || !finalText) return;
+        const timing = this.turnClock.take('Me', Date.now());
+```
+
+In `src/features/listen/stt/sttService.js`, find:
+
+```js
+            this.onTranscriptionComplete('Me', finalText);
+```
+
+Replace with:
+
+```js
+            this.onTranscriptionComplete('Me', finalText, timing);
+```
+
+In `src/features/listen/stt/sttService.js`, find:
+
+```js
+        const finalText = (this.theirCompletionBuffer + this.theirCurrentUtterance).trim();
+        if (!this.modelInfo || !finalText) return;
+```
+
+Replace with:
+
+```js
+        const finalText = (this.theirCompletionBuffer + this.theirCurrentUtterance).trim();
+        if (!this.modelInfo || !finalText) return;
+        const timing = this.turnClock.take('Them', Date.now());
+```
+
+In `src/features/listen/stt/sttService.js`, find:
+
+```js
+            this.onTranscriptionComplete('Them', finalText);
+```
+
+Replace with:
+
+```js
+            this.onTranscriptionComplete('Them', finalText, timing);
+```
+
+- [ ] **Step 5: Send every provider result through `publishSttUpdate`**
+
+Inside `initializeSttSessions` there are 8 calls that start `this.sendToRenderer('stt-update', {`. Each becomes `this.publishSttUpdate({`. The two `stt-update` sends inside the flush methods stay as they are: they announce the finished turn and must not start the next one. Run this from the repository root. It rewrites exactly those 8 and stops if it counts a different number:
+
+```bash
+node - <<'EOF'
+const fs = require('fs');
+const file = 'src/features/listen/stt/sttService.js';
+const source = fs.readFileSync(file, 'utf8');
+const at = source.indexOf('    async initializeSttSessions(');
+const needle = "this.sendToRenderer('stt-update', {";
+const tail = source.slice(at);
+const count = tail.split(needle).length - 1;
+if (at < 0 || count !== 8) throw new Error(`expected 8 call sites inside initializeSttSessions, found ${count}`);
+fs.writeFileSync(file, source.slice(0, at) + tail.split(needle).join('this.publishSttUpdate({'));
+console.log('rewrote 8 call sites');
+EOF
+```
+
+Expected: `rewrote 8 call sites`
+
+Then check both counts:
+
+```bash
+grep -c "this.publishSttUpdate({" src/features/listen/stt/sttService.js
+grep -c "this.sendToRenderer('stt-update'" src/features/listen/stt/sttService.js
+```
+
+Expected: `8`, then `3` (the one inside `publishSttUpdate` and the two in the flush methods).
+
+- [ ] **Step 6: Flush pending turns when the sessions close**
+
+`closeSessions()` has already cleared both debounce timers by this point, so nothing fires twice.
+
+In `src/features/listen/stt/sttService.js`, find:
+
+```js
+        const closePromises = [];
+```
+
+Replace with:
+
+```js
+        // A turn still waiting on the debounce, or an interim result that never
+        // became final, is the end of the conversation. Save it instead of
+        // dropping it with the buffers below.
+        this.flushMyCompletion();
+        this.flushTheirCompletion();
+        this.turnClock = new TurnClock();
+
+        const closePromises = [];
+```
+
+- [ ] **Step 7: Run the test to verify it passes**
+
+Run: `npx vitest run test/sttTurnTiming.test.mjs`
+Expected: PASS, `Tests  7 passed (7)`
+
+- [ ] **Step 8: Commit**
+
+```bash
+git add src/features/listen/stt/sttService.js test/sttTurnTiming.test.mjs
+git commit -m "Listen: time each turn from its first result to its last, and save a turn still pending at close" -m "Closing the STT sessions cleared the debounce timers and buffers, so the last thing said before Stop was never saved." -m "Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>"
+```
+
+---
+
+### Task 3: Schema and repositories
+
+**Files:**
+- Modify: `src/features/common/config/schema.js`
+- Modify: `src/features/listen/stt/repositories/sqlite.repository.js` (whole file)
+- Modify: `src/features/listen/stt/repositories/index.js`
+- Modify: `src/features/common/repositories/session/sqlite.repository.js`
+- Modify: `src/features/common/repositories/session/index.js`
+- Test: `test/exportRepositories.test.mjs`
+
+There is no migration to write. At startup `sqliteClient.synchronizeSchema()` compares each table with `schema.js` and adds any missing column, so the two new columns appear on the next launch and old rows hold `NULL` in them. The unit test puts a recording fake behind `sqliteClient`; Step 8 then runs the same SQL against a real SQLite.
+
+- [ ] **Step 1: Write the failing test**
+
+```js
+// test/exportRepositories.test.mjs
+// better-sqlite3 in node_modules is built for Electron, so it cannot load
+// under vitest. These tests put a recording fake behind sqliteClient and
+// check what the repositories send to it.
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
+
+const stub = (name, exports) => {
+    const id = require.resolve(name);
+    require.cache[id] = { id, filename: id, loaded: true, exports };
+};
+
+const calls = [];
+const record = (sql, method) => (...params) => { calls.push({ sql, method, params }); return method === 'all' ? [] : { changes: 1 }; };
+const db = { prepare: sql => ({ run: record(sql, 'run'), all: record(sql, 'all'), get: record(sql, 'get') }) };
+
+stub('../src/features/common/services/sqliteClient', { getDb: () => db });
+stub('../src/features/common/services/authService', { getCurrentUserId: () => 'u1' });
+
+const sttRepository = require('../src/features/listen/stt/repositories');
+const sessionRepository = require('../src/features/common/repositories/session');
+const LATEST_SCHEMA = require('../src/features/common/config/schema');
+
+/** Column name -> bound value for the last INSERT. */
+function insertedRow() {
+    const { sql, params } = calls.at(-1);
+    const columns = /\(([^)]+)\)\s+VALUES/.exec(sql)[1].split(',').map(c => c.trim());
+    return Object.fromEntries(columns.map((column, i) => [column, params[i]]));
+}
+
+beforeEach(() => { calls.length = 0; });
+afterEach(() => { vi.useRealTimers(); });
+
+describe('transcripts schema', () => {
+    it('has the two millisecond columns', () => {
+        const columns = LATEST_SCHEMA.transcripts.columns.map(c => c.name);
+        expect(columns).toContain('started_at_ms');
+        expect(columns).toContain('ended_at_ms');
+    });
+});
+
+describe('sttRepository.addTranscript', () => {
+    it('stores the turn start and end in milliseconds and in whole seconds', () => {
+        sttRepository.addTranscript({ sessionId: 's1', speaker: 'Me', text: 'hi', startedAtMs: 1_797_793_343_250, endedAtMs: 1_797_793_345_900 });
+        expect(insertedRow()).toMatchObject({
+            session_id: 's1', speaker: 'Me', text: 'hi',
+            started_at_ms: 1_797_793_343_250, ended_at_ms: 1_797_793_345_900,
+            start_at: 1_797_793_343, end_at: 1_797_793_345,
+        });
+    });
+
+    it('uses the insert time when the caller has no timing', () => {
+        vi.useFakeTimers();
+        vi.setSystemTime(1_797_793_400_500);
+        sttRepository.addTranscript({ sessionId: 's1', speaker: 'Them', text: 'hello' });
+        expect(insertedRow()).toMatchObject({
+            started_at_ms: 1_797_793_400_500, ended_at_ms: 1_797_793_400_500,
+            start_at: 1_797_793_400, end_at: 1_797_793_400, created_at: 1_797_793_400,
+        });
+    });
+
+    it('never stores an end before the start', () => {
+        sttRepository.addTranscript({ sessionId: 's1', speaker: 'Me', text: 'x', startedAtMs: 5000, endedAtMs: 4000 });
+        expect(insertedRow()).toMatchObject({ started_at_ms: 5000, ended_at_ms: 5000 });
+    });
+});
+
+describe('sttRepository.getAllTranscriptsBySessionId', () => {
+    it('reads turns back by turn start, oldest rows falling back to start_at', () => {
+        sttRepository.getAllTranscriptsBySessionId('s1');
+        expect(calls.at(-1).params).toEqual(['s1']);
+        expect(calls.at(-1).sql).toMatch(/ORDER BY COALESCE\(started_at_ms, start_at \* 1000\) ASC, rowid ASC/);
+    });
+});
+
+describe('sessionRepository.getLatestListen', () => {
+    it('asks for the newest listen session of the current user', () => {
+        sessionRepository.getLatestListen();
+        const { sql, method, params } = calls.at(-1);
+        expect(method).toBe('get');
+        expect(params).toEqual(['default_user']);
+        expect(sql).toMatch(/session_type = 'listen'/);
+        expect(sql).toMatch(/ORDER BY started_at DESC, rowid DESC\s+LIMIT 1/);
+    });
+});
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `npx vitest run test/exportRepositories.test.mjs`
+Expected: FAIL, `Tests  6 failed (6)`. The errors include `expected [ Array(9) ] to include 'started_at_ms'` and `sessionRepository.getLatestListen is not a function`.
+
+- [ ] **Step 3: Add the two columns to the schema**
+
+In `src/features/common/config/schema.js`, find:
+
+```js
+            { name: 'end_at', type: 'INTEGER' },
+            { name: 'speaker', type: 'TEXT' },
+```
+
+Replace with:
+
+```js
+            { name: 'end_at', type: 'INTEGER' },
+            { name: 'started_at_ms', type: 'INTEGER' },
+            { name: 'ended_at_ms', type: 'INTEGER' },
+            { name: 'speaker', type: 'TEXT' },
+```
+
+- [ ] **Step 4: Store and read the turn times**
+
+Replace the whole of `src/features/listen/stt/repositories/sqlite.repository.js` with:
+
+```js
+const sqliteClient = require('../../../common/services/sqliteClient');
+
+function addTranscript({ uid, sessionId, speaker, text, startedAtMs, endedAtMs }) {
+    // uid is ignored in the SQLite implementation
+    const db = sqliteClient.getDb();
+    const transcriptId = require('crypto').randomUUID();
+    const nowMs = Date.now();
+    // Turn times come from the STT turn clock. A caller without them gets the
+    // insert time for both, which is what start_at used to hold.
+    const startMs = Number.isFinite(startedAtMs) ? startedAtMs : nowMs;
+    const endMs = Number.isFinite(endedAtMs) ? Math.max(endedAtMs, startMs) : startMs;
+    const query = `INSERT INTO transcripts (id, session_id, start_at, end_at, started_at_ms, ended_at_ms, speaker, text, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+
+    try {
+        db.prepare(query).run(
+            transcriptId, sessionId,
+            Math.floor(startMs / 1000), Math.floor(endMs / 1000),
+            startMs, endMs,
+            speaker, text,
+            Math.floor(nowMs / 1000),
+        );
+        return { id: transcriptId };
+    } catch (err) {
+        console.error('Error adding transcript:', err);
+        throw err;
+    }
+}
+
+function getAllTranscriptsBySessionId(sessionId) {
+    const db = sqliteClient.getDb();
+    // By turn start, not by insert: a long turn is saved after a short reply
+    // that began later. Rows from before the ms columns fall back to start_at.
+    const query = "SELECT * FROM transcripts WHERE session_id = ? ORDER BY COALESCE(started_at_ms, start_at * 1000) ASC, rowid ASC";
+    return db.prepare(query).all(sessionId);
+}
+
+module.exports = {
+    addTranscript,
+    getAllTranscriptsBySessionId,
+};
+```
+
+- [ ] **Step 5: Pass the turn times through the adapter**
+
+In `src/features/listen/stt/repositories/index.js`, find:
+
+```js
+    addTranscript: ({ sessionId, speaker, text }) =>
+        sqliteRepository.addTranscript({ uid: uid(), sessionId, speaker, text }),
+```
+
+Replace with:
+
+```js
+    addTranscript: ({ sessionId, speaker, text, startedAtMs, endedAtMs }) =>
+        sqliteRepository.addTranscript({ uid: uid(), sessionId, speaker, text, startedAtMs, endedAtMs }),
+```
+
+- [ ] **Step 6: Add `getLatestListen` to the session repository**
+
+In `src/features/common/repositories/session/sqlite.repository.js`, find:
+
+```js
+function create(uid, type = 'ask') {
+```
+
+Replace with:
+
+```js
+/** The most recently started listen session for a user, or undefined. */
+function getLatestListen(uid) {
+    const db = sqliteClient.getDb();
+    const query = "SELECT * FROM sessions WHERE uid = ? AND session_type = 'listen' ORDER BY started_at DESC, rowid DESC LIMIT 1";
+    return db.prepare(query).get(uid);
+}
+
+function create(uid, type = 'ask') {
+```
+
+In `src/features/common/repositories/session/sqlite.repository.js`, find:
+
+```js
+module.exports = {
+    getById,
+```
+
+Replace with:
+
+```js
+module.exports = {
+    getById,
+    getLatestListen,
+```
+
+In `src/features/common/repositories/session/index.js`, find:
+
+```js
+    getById: (id) => sqliteRepository.getById(id),
+```
+
+Replace with:
+
+```js
+    getById: (id) => sqliteRepository.getById(id),
+    getLatestListen: () => sqliteRepository.getLatestListen(uid()),
+```
+
+- [ ] **Step 7: Run the test to verify it passes**
+
+Run: `npx vitest run test/exportRepositories.test.mjs`
+Expected: PASS, `Tests  6 passed (6)`
+
+- [ ] **Step 8: Check the SQL against a real SQLite**
+
+This uses Electron as a plain Node runtime, because `better-sqlite3` in this repository is built for Electron. It creates an in-memory database, so it reads and writes nothing of the user's. Run from the repository root:
+
+```bash
+cat > "${TMPDIR:-/tmp}/check-transcript-sql.js" <<'EOF'
+// One-off check of the repository SQL against a real in-memory SQLite.
+// Run from the repository root with Electron as Node (better-sqlite3 here is
+// built for Electron, not for the system Node).
+const path = require('path');
+const root = process.cwd();
+const Database = require(path.join(root, 'node_modules/better-sqlite3'));
+const db = new Database(':memory:');
+
+db.exec(`CREATE TABLE transcripts (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, start_at INTEGER, end_at INTEGER, speaker TEXT, text TEXT, lang TEXT, created_at INTEGER, sync_state TEXT DEFAULT 'clean')`);
+db.prepare(`INSERT INTO transcripts (id, session_id, start_at, speaker, text, created_at) VALUES ('old', 's1', 100, 'Me', 'row from before the ms columns', 100)`).run();
+db.exec('ALTER TABLE transcripts ADD COLUMN started_at_ms INTEGER');
+db.exec('ALTER TABLE transcripts ADD COLUMN ended_at_ms INTEGER');
+db.exec(`CREATE TABLE sessions (id TEXT PRIMARY KEY, uid TEXT NOT NULL, title TEXT, session_type TEXT DEFAULT 'ask', started_at INTEGER, ended_at INTEGER, sync_state TEXT DEFAULT 'clean', updated_at INTEGER)`);
+db.prepare(`INSERT INTO sessions (id, uid, title, session_type, started_at) VALUES ('a', 'u1', 'ask one', 'ask', 300), ('l1', 'u1', 'older listen', 'listen', 100), ('l2', 'u1', 'newer listen', 'listen', 200), ('x', 'u2', 'someone else', 'listen', 900)`).run();
+
+const clientId = require.resolve(path.join(root, 'src/features/common/services/sqliteClient'));
+require.cache[clientId] = { id: clientId, filename: clientId, loaded: true, exports: { getDb: () => db } };
+const stt = require(path.join(root, 'src/features/listen/stt/repositories/sqlite.repository'));
+const sessions = require(path.join(root, 'src/features/common/repositories/session/sqlite.repository'));
+
+stt.addTranscript({ sessionId: 's1', speaker: 'Them', text: 'short reply, began later, saved first', startedAtMs: 105500, endedAtMs: 106000 });
+stt.addTranscript({ sessionId: 's1', speaker: 'Me', text: 'long turn, began earlier, saved second', startedAtMs: 101200, endedAtMs: 108000 });
+stt.addTranscript({ sessionId: 's1', speaker: 'Me', text: 'epoch-sized times', startedAtMs: 1797793343250, endedAtMs: 1797793345900 });
+
+for (const row of stt.getAllTranscriptsBySessionId('s1')) {
+    console.log(JSON.stringify([row.text, row.start_at, row.end_at, row.started_at_ms, row.ended_at_ms]));
+}
+console.log('storage class:', db.prepare(`SELECT typeof(started_at_ms) AS t FROM transcripts WHERE text = 'epoch-sized times'`).get().t);
+console.log('latest listen for u1:', sessions.getLatestListen('u1').id);
+console.log('latest listen for nobody:', sessions.getLatestListen('nobody'));
+EOF
+ELECTRON_RUN_AS_NODE=1 ./node_modules/.bin/electron "${TMPDIR:-/tmp}/check-transcript-sql.js"
+```
+
+Expected, exactly:
+
+```
+["row from before the ms columns",100,null,null,null]
+["long turn, began earlier, saved second",101,108,101200,108000]
+["short reply, began later, saved first",105,106,105500,106000]
+["epoch-sized times",1797793343,1797793345,1797793343250,1797793345900]
+storage class: integer
+latest listen for u1: l2
+latest listen for nobody: undefined
+```
+
+Line 1 is a row from before the change: it sorts by its `start_at`. Lines 2 and 3 come back in spoken order although they were saved in the other order. Line 4 shows an epoch time in milliseconds stored and read back whole.
+
+- [ ] **Step 9: Commit**
+
+```bash
+git add src/features/common/config/schema.js src/features/listen/stt/repositories/sqlite.repository.js src/features/listen/stt/repositories/index.js src/features/common/repositories/session/sqlite.repository.js src/features/common/repositories/session/index.js test/exportRepositories.test.mjs
+git commit -m "Transcripts: store each turn's start and end in milliseconds and read turns in spoken order" -m "Also adds sessionRepository.getLatestListen, which the export commands use when no session is live." -m "Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>"
+```
+
+---
+
+### Task 4: The Markdown renderer (`sessionMarkdown.js`)
+
+**Files:**
+- Create: `src/features/export/sessionMarkdown.js`
+- Test: `test/sessionMarkdown.test.mjs`
+
+The stored summary is a rolling analysis of the last 30 turns, not meeting notes, and `action_json` holds suggested follow-up questions, not action items. The document says so: the section is called "Live summary" and there is no action-items section. The spec's "Document" and "Rules" sections define the output; the first test pins it character for character.
+
+- [ ] **Step 1: Write the failing test**
+
+```js
+import { describe, it, expect } from 'vitest';
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
+const {
+    renderSessionMarkdown, displayTitle, exportFileName, sanitizeFileName,
+    topicFromSummaryText, isPlaceholderTitle, readExportHeader, formatOffset,
+} = require('../src/features/export/sessionMarkdown');
+
+// 2026-12-20 14:02:11 at UTC-5.
+const START = Date.UTC(2026, 11, 20, 19, 2, 11) / 1000;
+const START_MS = START * 1000;
+const OPTIONS = { now: new Date(Date.UTC(2026, 11, 20, 19, 50, 3)), utcOffsetMinutes: -300 };
+
+const session = (over = {}) => ({ id: '3f6c1e0a-0000-4000-8000-000000000001', title: 'Session @ 2:02:11 PM', started_at: START, ...over });
+const turn = (speaker, text, startSec, endSec = startSec) => ({
+    speaker, text, start_at: START + startSec, started_at_ms: START_MS + startSec * 1000, ended_at_ms: START_MS + endSec * 1000,
+});
+const summary = (over = {}) => ({
+    text: '**Summary Overview**\n- New tiers launch in March\n\n**Key Topic: Pricing changes**\n- Three tiers replace two.',
+    tldr: 'New tiers launch in March\nEnterprise keeps its current price',
+    bullet_json: JSON.stringify(['Three tiers replace two.']),
+    action_json: JSON.stringify(['❓ What is the rollout date for the new tiers?', '✨ What should I say next?', '💬 Suggest follow-up questions']),
+    ...over,
+});
+const fullParts = () => ({
+    session: session(),
+    transcripts: [
+        turn('Me', 'Thanks for joining.', 12, 14),
+        turn('Them', 'Happy to be here.', 15, 17),
+        turn('Them', 'Let us wrap up.', 46 * 60 + 30, 47 * 60),
+    ],
+    aiMessages: [
+        { role: 'user', content: 'What did they say about pricing?', sent_at: START + 723 },
+        { role: 'assistant', content: 'Three tiers.\n\n- Starter\n- Team', sent_at: START + 725 },
+    ],
+    summary: summary(),
+});
+
+const EXPECTED = `---
+epsilon_session: "3f6c1e0a-0000-4000-8000-000000000001"
+title: "Pricing changes"
+date: "2026-12-20T14:02:11-05:00"
+duration_minutes: 47
+exported_at: "2026-12-20T14:50:03-05:00"
+---
+
+# Pricing changes
+
+## Live summary
+
+_Rolling summary, weighted to the end of the call._
+
+- New tiers launch in March
+- Enterprise keeps its current price
+
+### Pricing changes
+
+- Three tiers replace two.
+
+## Suggested follow-ups
+
+- What is the rollout date for the new tiers?
+
+## Ask
+
+**[12:03] What did they say about pricing?**
+
+> Three tiers.
+>
+> - Starter
+> - Team
+
+## Transcript
+
+- **Me** [00:12]: Thanks for joining.
+- **Them** [00:15]: Happy to be here.
+- **Them** [46:30]: Let us wrap up.
+`;
+
+describe('renderSessionMarkdown', () => {
+    it('renders a full session exactly', () => {
+        expect(renderSessionMarkdown(fullParts(), OPTIONS)).toBe(EXPECTED);
+    });
+
+    it('leaves out each empty section together with its heading', () => {
+        const bare = renderSessionMarkdown({ session: session(), transcripts: [turn('Me', 'Hello there.', 5)], aiMessages: [], summary: null }, OPTIONS);
+        expect(bare).not.toContain('## Live summary');
+        expect(bare).not.toContain('## Suggested follow-ups');
+        expect(bare).not.toContain('## Ask');
+        expect(bare).toContain('## Transcript');
+
+        const askOnly = renderSessionMarkdown({ ...fullParts(), transcripts: [], summary: null }, OPTIONS);
+        expect(askOnly).toContain('## Ask');
+        expect(askOnly).not.toContain('## Transcript');
+    });
+
+    it('ends with exactly one newline and has no blank runs', () => {
+        const out = renderSessionMarkdown(fullParts(), OPTIONS);
+        expect(out.endsWith('\n')).toBe(true);
+        expect(out.endsWith('\n\n')).toBe(false);
+        expect(out).not.toMatch(/\n{3,}/);
+    });
+
+    it('drops the transcript when includeTranscript is false', () => {
+        const out = renderSessionMarkdown(fullParts(), { ...OPTIONS, includeTranscript: false });
+        expect(out).not.toContain('## Transcript');
+        expect(out).toContain('## Ask');
+    });
+
+    it('orders turns by when they started, not by the order they were saved', () => {
+        const parts = { session: session(), transcripts: [turn('Them', 'Second.', 20), turn('Me', 'First.', 10)] };
+        const out = renderSessionMarkdown(parts, OPTIONS);
+        expect(out.indexOf('First.')).toBeLessThan(out.indexOf('Second.'));
+    });
+
+    it('falls back to start_at in seconds for rows saved before the ms columns, keeping ties in input order', () => {
+        const old = (speaker, text, sec) => ({ speaker, text, start_at: START + sec });
+        const out = renderSessionMarkdown({ session: session(), transcripts: [old('Me', 'One.', 30), old('Them', 'Two.', 30)] }, OPTIONS);
+        expect(out).toContain('- **Me** [00:30]: One.\n- **Them** [00:30]: Two.');
+    });
+
+    it('puts a turn on one line whatever whitespace it holds', () => {
+        const out = renderSessionMarkdown({ session: session(), transcripts: [turn('Me', 'line one\nline  two', 1)] }, OPTIONS);
+        expect(out).toContain('- **Me** [00:01]: line one line two\n');
+    });
+
+    it('never lists the two fixed prompts as follow-ups', () => {
+        const out = renderSessionMarkdown(fullParts(), OPTIONS);
+        expect(out).not.toContain('What should I say next?');
+        expect(out).not.toContain('Suggest follow-up questions');
+        const none = renderSessionMarkdown({ ...fullParts(), summary: summary({ action_json: JSON.stringify(['✨ What should I say next?']) }) }, OPTIONS);
+        expect(none).not.toContain('## Suggested follow-ups');
+    });
+
+    it('names the topic section "Current topic" when the analysis text has no topic line', () => {
+        const out = renderSessionMarkdown({ ...fullParts(), session: session({ title: 'Weekly sync' }), summary: summary({ text: '' }) }, OPTIONS);
+        expect(out).toContain('### Current topic\n\n- Three tiers replace two.');
+    });
+
+    it('survives summary columns that are not valid JSON', () => {
+        const out = renderSessionMarkdown({ ...fullParts(), summary: summary({ bullet_json: 'oops', action_json: null }) }, OPTIONS);
+        expect(out).toContain('## Live summary');
+        expect(out).not.toContain('## Suggested follow-ups');
+    });
+
+    it('marks a question that never got an answer', () => {
+        const parts = { session: session(), aiMessages: [{ role: 'user', content: 'Still there?', sent_at: START + 5 }] };
+        expect(renderSessionMarkdown(parts, OPTIONS)).toContain('**[00:05] Still there?**\n\n> (no answer recorded)');
+    });
+
+    it('keeps a heading inside an answer inside the quote', () => {
+        const parts = {
+            session: session(),
+            aiMessages: [
+                { role: 'user', content: 'Outline it', sent_at: START + 1 },
+                { role: 'assistant', content: '## Plan\nStep one', sent_at: START + 2 },
+            ],
+        };
+        const out = renderSessionMarkdown(parts, OPTIONS);
+        expect(out).toContain('> ## Plan\n> Step one');
+        expect(out).not.toMatch(/^## Plan/m);
+    });
+
+    it('measures duration to the last activity, with a floor of one minute', () => {
+        const short = renderSessionMarkdown({ session: session(), transcripts: [turn('Me', 'Hi.', 3, 4)] }, OPTIONS);
+        expect(short).toContain('duration_minutes: 1\n');
+        const askLate = renderSessionMarkdown({ session: session(), aiMessages: [{ role: 'user', content: 'q', sent_at: START + 600 }] }, OPTIONS);
+        expect(askLate).toContain('duration_minutes: 10\n');
+    });
+
+    it('keeps the front matter readable when the title holds a colon and quotes', () => {
+        const out = renderSessionMarkdown({ session: session({ title: 'He said: "go"' }), transcripts: [turn('Me', 'Hi.', 1)] }, OPTIONS);
+        expect(out).toContain('title: "He said: \\"go\\""');
+        expect(readExportHeader(out)).toEqual({
+            sessionId: '3f6c1e0a-0000-4000-8000-000000000001',
+            exportedAtMs: Date.UTC(2026, 11, 20, 19, 50, 3),
+        });
+    });
+});
+
+describe('formatOffset', () => {
+    it('prints mm:ss, switches to h:mm:ss at one hour, and clamps below zero', () => {
+        expect(formatOffset(0)).toBe('00:00');
+        expect(formatOffset(59_999)).toBe('00:59');
+        expect(formatOffset(3_599_000)).toBe('59:59');
+        expect(formatOffset(3_600_000)).toBe('1:00:00');
+        expect(formatOffset(3_723_000)).toBe('1:02:03');
+        expect(formatOffset(-5000)).toBe('00:00');
+    });
+});
+
+describe('titles', () => {
+    it('recognises the placeholder a new session is created with', () => {
+        expect(isPlaceholderTitle('Session @ 2:02:11 PM')).toBe(true);
+        expect(isPlaceholderTitle('')).toBe(true);
+        expect(isPlaceholderTitle(null)).toBe(true);
+        expect(isPlaceholderTitle('Pricing changes')).toBe(false);
+    });
+
+    it('reads the topic out of the analysis text', () => {
+        expect(topicFromSummaryText('**Key Topic: Pricing changes**\n- a')).toBe('Pricing changes');
+        expect(topicFromSummaryText('**Key Topic:   Hiring plan:**')).toBe('Hiring plan');
+        expect(topicFromSummaryText('no topic here')).toBe('');
+        expect(topicFromSummaryText(null)).toBe('');
+    });
+
+    it('uses the stored title, then the topic, then the local start time', () => {
+        expect(displayTitle(session({ title: 'Weekly sync' }), summary(), OPTIONS)).toBe('Weekly sync');
+        expect(displayTitle(session(), summary(), OPTIONS)).toBe('Pricing changes');
+        expect(displayTitle(session(), null, OPTIONS)).toBe('Meeting 14.02');
+        expect(displayTitle(session({ title: '' }), summary({ text: '' }), OPTIONS)).toBe('Meeting 14.02');
+    });
+});
+
+describe('file names', () => {
+    it('dates the file by the local start and uses the display title', () => {
+        expect(exportFileName(session(), summary(), OPTIONS)).toBe('2026-12-20 Pricing changes.md');
+        expect(exportFileName(session(), null, OPTIONS)).toBe('2026-12-20 Meeting 14.02.md');
+        // 02:30 UTC on the 21st is still the 20th at UTC-5.
+        const late = session({ started_at: Date.UTC(2026, 11, 21, 2, 30, 0) / 1000 });
+        expect(exportFileName(late, summary(), OPTIONS)).toBe('2026-12-20 Pricing changes.md');
+    });
+
+    it('turns every forbidden character into a space', () => {
+        expect(sanitizeFileName('a/b\\c:d*e?f"g<h>i|j#k^l[m]n')).toBe('a b c d e f g h i j k l m n');
+        expect(sanitizeFileName('tab\tand\nnewline')).toBe('tab and newline');
+    });
+
+    it('strips leading dots and trailing dots or spaces', () => {
+        expect(sanitizeFileName('..hidden')).toBe('hidden');
+        expect(sanitizeFileName('  Q4 plan. ')).toBe('Q4 plan');
+    });
+
+    it('cuts a long title at a word boundary within 80 characters', () => {
+        const long = 'alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau';
+        const out = sanitizeFileName(long);
+        expect(out.length).toBeLessThanOrEqual(80);
+        expect(long.startsWith(out)).toBe(true);
+        expect(long[out.length]).toBe(' ');
+        expect(sanitizeFileName('x'.repeat(200))).toBe('x'.repeat(80));
+    });
+
+    it('never returns an empty name', () => {
+        expect(sanitizeFileName('')).toBe('Meeting');
+        expect(sanitizeFileName('///')).toBe('Meeting');
+        expect(sanitizeFileName(null)).toBe('Meeting');
+    });
+});
+
+describe('readExportHeader', () => {
+    it('returns null for text that is not an Epsilon export', () => {
+        expect(readExportHeader('# Just a note')).toBeNull();
+        expect(readExportHeader('---\ntitle: "x"\n---\n')).toBeNull();
+        expect(readExportHeader('')).toBeNull();
+    });
+
+    it('still recognises a header whose quotes a notes app removed', () => {
+        const text = '---\nepsilon_session: abc-123\nexported_at: 2026-12-20T14:50:03-05:00\ntags: [a, b]\n---\n\n# x\n';
+        expect(readExportHeader(text)).toEqual({ sessionId: 'abc-123', exportedAtMs: Date.UTC(2026, 11, 20, 19, 50, 3) });
+    });
+
+    it('reports a missing export time as null', () => {
+        expect(readExportHeader('---\nepsilon_session: "abc"\n---\n')).toEqual({ sessionId: 'abc', exportedAtMs: null });
+    });
+});
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `npx vitest run test/sessionMarkdown.test.mjs`
+Expected: FAIL with `Error: Cannot find module '../src/features/export/sessionMarkdown'`
+
+- [ ] **Step 3: Write the implementation**
+
+```js
+/**
+ * A session as one Markdown document, and the file name it is saved under.
+ *
+ * Pure: no Electron, no filesystem, no clock of its own. The caller passes
+ * the rows the repositories return and the time zone to print local times in.
+ *
+ * @typedef {object} SessionParts
+ * @property {object} session            row from `sessions`
+ * @property {object[]} [transcripts]    rows from `transcripts`
+ * @property {object[]} [aiMessages]     rows from `ai_messages`
+ * @property {object|null} [summary]     row from `summaries`
+ *
+ * @typedef {object} RenderOptions
+ * @property {Date} [now]                    export time, default new Date()
+ * @property {number} [utcOffsetMinutes]     minutes east of UTC for local times, default 0
+ * @property {boolean} [includeTranscript]   default true
+ */
+
+const PLACEHOLDER_TITLE = /^Session @ /;
+const FOLLOW_UP_PREFIX = '❓';
+const MAX_TITLE_LENGTH = 80;
+
+const pad2 = n => String(n).padStart(2, '0');
+const oneLine = text => String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
+
+/** True for an empty title or the `Session @ <time>` one a new session is created with. */
+function isPlaceholderTitle(title) {
+    const text = String(title || '').trim();
+    return !text || PLACEHOLDER_TITLE.test(text);
+}
+
+/** Wall-clock fields of an instant at a fixed UTC offset. */
+function localParts(ms, utcOffsetMinutes) {
+    const d = new Date(ms + utcOffsetMinutes * 60000);
+    return {
+        year: d.getUTCFullYear(), month: d.getUTCMonth() + 1, day: d.getUTCDate(),
+        hour: d.getUTCHours(), minute: d.getUTCMinutes(), second: d.getUTCSeconds(),
+    };
+}
+
+/** `2026-12-20T14:02:11-05:00` */
+function isoLocal(ms, utcOffsetMinutes) {
+    const p = localParts(ms, utcOffsetMinutes);
+    const abs = Math.abs(utcOffsetMinutes);
+    const zone = `${utcOffsetMinutes < 0 ? '-' : '+'}${pad2(Math.floor(abs / 60))}:${pad2(abs % 60)}`;
+    return `${p.year}-${pad2(p.month)}-${pad2(p.day)}T${pad2(p.hour)}:${pad2(p.minute)}:${pad2(p.second)}${zone}`;
+}
+
+/** `mm:ss`, or `h:mm:ss` from one hour. Negative input clamps to zero. */
+function formatOffset(ms) {
+    const total = Math.max(0, Math.floor(ms / 1000));
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    return h > 0 ? `${h}:${pad2(m)}:${pad2(s)}` : `${pad2(m)}:${pad2(s)}`;
+}
+
+/** `X` from the `**Key Topic: X**` line the live analysis writes, else ''. */
+function topicFromSummaryText(text) {
+    const match = /\*\*Key Topic:\s*(.+?)\*\*/.exec(String(text || ''));
+    return match ? match[1].trim().replace(/:$/, '').trim() : '';
+}
+
+const sessionStartMs = session => (Number(session && session.started_at) || 0) * 1000;
+const turnStartMs = t => (t.started_at_ms != null ? Number(t.started_at_ms) : (Number(t.start_at) || 0) * 1000);
+const turnEndMs = t => (t.ended_at_ms != null ? Number(t.ended_at_ms) : turnStartMs(t));
+
+function parseList(json) {
+    try {
+        const value = JSON.parse(json || '[]');
+        return Array.isArray(value) ? value.filter(item => typeof item === 'string') : [];
+    } catch {
+        return [];
+    }
+}
+
+/** Stored title, else the summary's topic, else `Meeting HH.mm` from the local start time. */
+function displayTitle(session, summary, options = {}) {
+    if (!isPlaceholderTitle(session && session.title)) return oneLine(session.title);
+    const topic = topicFromSummaryText(summary && summary.text);
+    if (topic) return oneLine(topic);
+    const p = localParts(sessionStartMs(session), options.utcOffsetMinutes || 0);
+    return `Meeting ${pad2(p.hour)}.${pad2(p.minute)}`;
+}
+
+/** Safe on macOS, Windows and inside an Obsidian wikilink. Never empty. */
+function sanitizeFileName(text) {
+    let name = String(text || '')
+        .normalize('NFC')
+        .replace(/[/\\:*?"<>|#^[\]\u0000-\u001f\u007f]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .replace(/^[.\s]+/, '')
+        .replace(/[.\s]+$/, '');
+    if (name.length > MAX_TITLE_LENGTH) {
+        const cut = name.slice(0, MAX_TITLE_LENGTH + 1);
+        const lastSpace = cut.lastIndexOf(' ');
+        name = (lastSpace > 0 ? cut.slice(0, lastSpace) : cut.slice(0, MAX_TITLE_LENGTH)).replace(/[.\s]+$/, '');
+    }
+    return name || 'Meeting';
+}
+
+/** `YYYY-MM-DD <title>.md`, dated by the local session start. */
+function exportFileName(session, summary, options = {}) {
+    const p = localParts(sessionStartMs(session), options.utcOffsetMinutes || 0);
+    const title = sanitizeFileName(displayTitle(session, summary, options));
+    return `${p.year}-${pad2(p.month)}-${pad2(p.day)} ${title}.md`;
+}
+
+/**
+ * Reads the front matter of a file this module wrote. Tolerates a notes app
+ * that rewrote the quoting.
+ * @returns {{ sessionId: string, exportedAtMs: number|null } | null}  null when it is not an Epsilon export
+ */
+function readExportHeader(text) {
+    const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(String(text || ''));
+    if (!match) return null;
+    const fields = {};
+    for (const line of match[1].split(/\r?\n/)) {
+        const colon = line.indexOf(':');
+        if (colon <= 0) continue;
+        const raw = line.slice(colon + 1).trim();
+        let value;
+        try {
+            value = JSON.parse(raw);
+        } catch {
+            value = raw.replace(/^['"]|['"]$/g, '');
+        }
+        fields[line.slice(0, colon).trim()] = value;
+    }
+    if (typeof fields.epsilon_session !== 'string' || !fields.epsilon_session) return null;
+    const exportedAtMs = Date.parse(fields.exported_at);
+    return { sessionId: fields.epsilon_session, exportedAtMs: Number.isNaN(exportedAtMs) ? null : exportedAtMs };
+}
+
+function frontMatter(session, title, startMs, lastActivityMs, now, utcOffsetMinutes) {
+    return [
+        '---',
+        `epsilon_session: ${JSON.stringify(String(session.id))}`,
+        `title: ${JSON.stringify(title)}`,
+        `date: ${JSON.stringify(isoLocal(startMs, utcOffsetMinutes))}`,
+        `duration_minutes: ${Math.max(1, Math.round((lastActivityMs - startMs) / 60000))}`,
+        `exported_at: ${JSON.stringify(isoLocal(now.getTime(), utcOffsetMinutes))}`,
+        '---',
+    ].join('\n');
+}
+
+function summarySection(summary) {
+    if (!summary) return null;
+    const overview = String(summary.tldr || '').split('\n').map(oneLine).filter(Boolean);
+    const bullets = parseList(summary.bullet_json).map(oneLine).filter(Boolean);
+    if (!overview.length && !bullets.length) return null;
+    const lines = ['## Live summary', '', '_Rolling summary, weighted to the end of the call._'];
+    if (overview.length) lines.push('', ...overview.map(point => `- ${point}`));
+    if (bullets.length) {
+        lines.push('', `### ${topicFromSummaryText(summary.text) || 'Current topic'}`, '', ...bullets.map(point => `- ${point}`));
+    }
+    return lines.join('\n');
+}
+
+function followUpsSection(summary) {
+    const questions = parseList(summary && summary.action_json)
+        .filter(item => item.startsWith(FOLLOW_UP_PREFIX))
+        .map(item => oneLine(item.slice(FOLLOW_UP_PREFIX.length)))
+        .filter(Boolean);
+    if (!questions.length) return null;
+    return ['## Suggested follow-ups', '', ...questions.map(q => `- ${q}`)].join('\n');
+}
+
+function askSection(aiMessages, startMs) {
+    const ordered = aiMessages
+        .map((message, index) => ({ message, index }))
+        .sort((a, b) => (a.message.sent_at || 0) - (b.message.sent_at || 0) || a.index - b.index)
+        .map(entry => entry.message);
+    const pairs = [];
+    let open = null;
+    for (const message of ordered) {
+        if (message.role === 'user') {
+            open = { atMs: (Number(message.sent_at) || 0) * 1000, question: message.content, answer: null };
+            pairs.push(open);
+        } else if (message.role === 'assistant' && open) {
+            open.answer = message.content;
+            open = null;
+        }
+    }
+    if (!pairs.length) return null;
+    const blocks = pairs.map(pair => {
+        const answer = String(pair.answer || '').trim() || '(no answer recorded)';
+        const quoted = answer.split(/\r?\n/).map(line => (line ? `> ${line}` : '>')).join('\n');
+        return `**[${formatOffset(pair.atMs - startMs)}] ${oneLine(pair.question)}**\n\n${quoted}`;
+    });
+    return ['## Ask', ...blocks].join('\n\n');
+}
+
+function transcriptSection(transcripts, startMs) {
+    const turns = transcripts
+        .map((turn, index) => ({ turn, index, atMs: turnStartMs(turn) }))
+        .sort((a, b) => a.atMs - b.atMs || a.index - b.index)
+        .filter(entry => oneLine(entry.turn.text));
+    if (!turns.length) return null;
+    const lines = turns.map(({ turn, atMs }) => `- **${oneLine(turn.speaker) || 'Speaker'}** [${formatOffset(atMs - startMs)}]: ${oneLine(turn.text)}`);
+    return ['## Transcript', '', ...lines].join('\n');
+}
+
+/**
+ * @param {SessionParts} parts
+ * @param {RenderOptions} [options]
+ * @returns {string} the document, ending in exactly one newline
+ */
+function renderSessionMarkdown(parts, options = {}) {
+    const { session } = parts;
+    const transcripts = parts.transcripts || [];
+    const aiMessages = parts.aiMessages || [];
+    const summary = parts.summary || null;
+    const utcOffsetMinutes = options.utcOffsetMinutes || 0;
+    const now = options.now || new Date();
+
+    const startMs = sessionStartMs(session);
+    const lastActivityMs = Math.max(
+        startMs,
+        ...transcripts.map(turnEndMs),
+        ...aiMessages.map(m => (Number(m.sent_at) || 0) * 1000),
+    );
+    const title = displayTitle(session, summary, { utcOffsetMinutes });
+
+    const blocks = [
+        frontMatter(session, title, startMs, lastActivityMs, now, utcOffsetMinutes),
+        `# ${title}`,
+        summarySection(summary),
+        followUpsSection(summary),
+        askSection(aiMessages, startMs),
+        options.includeTranscript === false ? null : transcriptSection(transcripts, startMs),
+    ];
+    return blocks.filter(Boolean).join('\n\n') + '\n';
+}
+
+module.exports = {
+    renderSessionMarkdown,
+    displayTitle,
+    exportFileName,
+    sanitizeFileName,
+    topicFromSummaryText,
+    isPlaceholderTitle,
+    readExportHeader,
+    formatOffset,
+};
+```
+
+- [ ] **Step 4: Run the test to verify it passes**
+
+Run: `npx vitest run test/sessionMarkdown.test.mjs`
+Expected: PASS, `Tests  26 passed (26)`
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/features/export/sessionMarkdown.js test/sessionMarkdown.test.mjs
+git commit -m "Export: render a session as Markdown, with its title and file name" -m "Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>"
+```
+
+---
+
+### Task 5: The file writer (`exportFiles.js`)
+
+**Files:**
+- Create: `src/features/export/exportFiles.js`
+- Test: `test/exportFiles.test.mjs`
+
+The export folder is usually a notes vault that the user edits and another program may sync. Two rules follow, and the tests hold both: a file is replaced only if it is this session's own export and has not been modified since it was written, and the folder is never created.
+
+- [ ] **Step 1: Write the failing test**
+
+```js
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { createRequire } from 'node:module';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+const require = createRequire(import.meta.url);
+const { writeExport, pickTargetPath, probeFolder } = require('../src/features/export/exportFiles');
+
+const EXPORTED_AT = Date.UTC(2026, 11, 20, 19, 50, 3);
+const NAME = '2026-12-20 Pricing changes.md';
+const doc = (sessionId, body = 'body') =>
+    `---\nepsilon_session: ${JSON.stringify(sessionId)}\nexported_at: "2026-12-20T19:50:03+00:00"\n---\n\n# Title\n\n${body}\n`;
+
+let dir;
+/** Set a file's modified time relative to the export time written in its header. */
+const setModified = (file, deltaMs) => fs.utimesSync(file, new Date(EXPORTED_AT + deltaMs), new Date(EXPORTED_AT + deltaMs));
+const names = () => fs.readdirSync(dir).sort();
+
+beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'epsilon-export-')); });
+afterEach(() => { fs.rmSync(dir, { recursive: true, force: true }); });
+
+describe('writeExport', () => {
+    it('writes a new file and leaves no temp file behind', async () => {
+        const result = await writeExport(dir, NAME, doc('s1'), 's1');
+        expect(result.path).toBe(path.join(dir, NAME));
+        expect(fs.readFileSync(result.path, 'utf8')).toBe(doc('s1'));
+        expect(names()).toEqual([NAME]);
+    });
+
+    it('removes its temp file and leaves no target when the write fails midway', async () => {
+        const rename = vi.spyOn(require('fs/promises'), 'rename').mockRejectedValueOnce(new Error('disk full'));
+        await expect(writeExport(dir, NAME, doc('s1'), 's1')).rejects.toThrow('disk full');
+        rename.mockRestore();
+        expect(names()).toEqual([]);
+    });
+
+    it('takes the next free name when the file belongs to something else', async () => {
+        fs.writeFileSync(path.join(dir, NAME), '# My own note\n');
+        const result = await writeExport(dir, NAME, doc('s1'), 's1');
+        expect(path.basename(result.path)).toBe('2026-12-20 Pricing changes (2).md');
+        expect(fs.readFileSync(path.join(dir, NAME), 'utf8')).toBe('# My own note\n');
+    });
+
+    it('does not replace another session that happens to share the name', async () => {
+        fs.writeFileSync(path.join(dir, NAME), doc('other'));
+        setModified(path.join(dir, NAME), 0);
+        const result = await writeExport(dir, NAME, doc('s1'), 's1');
+        expect(path.basename(result.path)).toBe('2026-12-20 Pricing changes (2).md');
+    });
+
+    it('replaces its own export in place when nobody edited it', async () => {
+        const first = await writeExport(dir, NAME, doc('s1', 'first'), 's1');
+        setModified(first.path, 500);
+        const second = await writeExport(dir, NAME, doc('s1', 'second'), 's1');
+        expect(second.path).toBe(first.path);
+        expect(fs.readFileSync(first.path, 'utf8')).toContain('second');
+        expect(names()).toEqual([NAME]);
+    });
+
+    it('keeps an export the user edited and writes beside it', async () => {
+        const first = await writeExport(dir, NAME, doc('s1', 'first'), 's1');
+        fs.appendFileSync(first.path, '\nmy own notes\n');
+        setModified(first.path, 60_000);
+        const second = await writeExport(dir, NAME, doc('s1', 'second'), 's1');
+        expect(path.basename(second.path)).toBe('2026-12-20 Pricing changes (2).md');
+        expect(fs.readFileSync(first.path, 'utf8')).toContain('my own notes');
+
+        // A third export refreshes the (2) file instead of piling up copies.
+        setModified(second.path, 0);
+        const third = await writeExport(dir, NAME, doc('s1', 'third'), 's1');
+        expect(third.path).toBe(second.path);
+        expect(names()).toEqual(['2026-12-20 Pricing changes (2).md', NAME]);
+    });
+
+    it('refuses a missing folder and does not create it', async () => {
+        const missing = path.join(dir, 'gone');
+        await expect(writeExport(missing, NAME, doc('s1'), 's1')).rejects.toMatchObject({ code: 'folder_missing' });
+        expect(fs.existsSync(missing)).toBe(false);
+        await expect(writeExport('', NAME, doc('s1'), 's1')).rejects.toMatchObject({ code: 'folder_missing' });
+    });
+
+    it('steps past a folder that has the target name', async () => {
+        fs.mkdirSync(path.join(dir, NAME));
+        const result = await writeExport(dir, NAME, doc('s1'), 's1');
+        expect(path.basename(result.path)).toBe('2026-12-20 Pricing changes (2).md');
+    });
+});
+
+describe('pickTargetPath', () => {
+    it('gives up after 99 names', async () => {
+        fs.writeFileSync(path.join(dir, 'n.md'), 'x');
+        for (let n = 2; n <= 99; n++) fs.writeFileSync(path.join(dir, `n (${n}).md`), 'x');
+        await expect(pickTargetPath(dir, 'n.md', 's1')).rejects.toMatchObject({ code: 'too_many_collisions' });
+    });
+});
+
+describe('probeFolder', () => {
+    it('passes for a writable folder and leaves nothing behind', async () => {
+        await probeFolder(dir);
+        expect(names()).toEqual([]);
+    });
+
+    it('fails for a missing folder', async () => {
+        await expect(probeFolder(path.join(dir, 'gone'))).rejects.toMatchObject({ code: 'folder_missing' });
+    });
+});
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `npx vitest run test/exportFiles.test.mjs`
+Expected: FAIL with `Error: Cannot find module '../src/features/export/exportFiles'`
+
+- [ ] **Step 3: Write the implementation**
+
+```js
+/**
+ * Where an export goes on disk, and writing it there.
+ *
+ * `fs` and `path` only. Everything is async so a slow or hung volume cannot
+ * block the main process; callers race these against a timeout.
+ *
+ * Two rules protect the user's notes folder:
+ *  - a file is only ever replaced if it is our own export of the same session
+ *    and nobody has edited it since;
+ *  - the folder is never created: a missing folder is an unmounted disk or a
+ *    moved vault, not a request to write somewhere new.
+ */
+const fs = require('fs/promises');
+const path = require('path');
+const { readExportHeader } = require('./sessionMarkdown');
+
+const HEADER_BYTES = 2048;
+const EDIT_TOLERANCE_MS = 2000;
+const MAX_CANDIDATES = 99;
+
+function exportError(code, message) {
+    const error = new Error(message);
+    error.code = code;
+    return error;
+}
+
+async function isDirectory(dir) {
+    if (!dir) return false;
+    try {
+        return (await fs.stat(dir)).isDirectory();
+    } catch {
+        return false;
+    }
+}
+
+async function exists(file) {
+    try {
+        await fs.access(file);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+async function readHead(file) {
+    const handle = await fs.open(file, 'r');
+    try {
+        const buffer = Buffer.alloc(HEADER_BYTES);
+        const { bytesRead } = await handle.read(buffer, 0, HEADER_BYTES, 0);
+        return buffer.toString('utf8', 0, bytesRead);
+    } finally {
+        await handle.close();
+    }
+}
+
+/** True when `file` is an export of `sessionId` that has not been modified since it was written. */
+async function isOursAndUntouched(file, sessionId) {
+    try {
+        const header = readExportHeader(await readHead(file));
+        if (!header || header.sessionId !== sessionId || header.exportedAtMs === null) return false;
+        return (await fs.stat(file)).mtimeMs <= header.exportedAtMs + EDIT_TOLERANCE_MS;
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * `name.md`, then `name (2).md` … `name (99).md`: the first that is free, or
+ * that is our own untouched export of this session.
+ */
+async function pickTargetPath(dir, fileName, sessionId) {
+    const ext = path.extname(fileName);
+    const base = path.basename(fileName, ext);
+    for (let n = 1; n <= MAX_CANDIDATES; n++) {
+        const candidate = path.join(dir, n === 1 ? fileName : `${base} (${n})${ext}`);
+        if (!(await exists(candidate))) return candidate;
+        if (await isOursAndUntouched(candidate, sessionId)) return candidate;
+    }
+    throw exportError('too_many_collisions', `More than ${MAX_CANDIDATES} files are named like ${fileName}`);
+}
+
+/**
+ * Writes `markdown` into `dir`. The target is whole or absent: the text goes
+ * to a dot-prefixed temp file (which notes apps ignore) and is renamed over.
+ * @returns {Promise<{ path: string }>}
+ */
+async function writeExport(dir, fileName, markdown, sessionId) {
+    if (!(await isDirectory(dir))) throw exportError('folder_missing', `Export folder not found: ${dir}`);
+    const target = await pickTargetPath(dir, fileName, sessionId);
+    const temp = path.join(dir, `.${path.basename(target)}.tmp`);
+    try {
+        await fs.writeFile(temp, markdown, 'utf8');
+        await fs.rename(temp, target);
+    } catch (error) {
+        await fs.rm(temp, { force: true }).catch(() => {});
+        throw error;
+    }
+    return { path: target };
+}
+
+/** Throws unless a file can be created and removed in `dir`. */
+async function probeFolder(dir) {
+    if (!(await isDirectory(dir))) throw exportError('folder_missing', `Export folder not found: ${dir}`);
+    const probe = path.join(dir, `.epsilon-probe-${process.pid}.tmp`);
+    await fs.writeFile(probe, '');
+    await fs.rm(probe, { force: true });
+}
+
+module.exports = { pickTargetPath, writeExport, probeFolder };
+```
+
+- [ ] **Step 4: Run the test to verify it passes**
+
+Run: `npx vitest run test/exportFiles.test.mjs`
+Expected: PASS, `Tests  11 passed (11)`
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/features/export/exportFiles.js test/exportFiles.test.mjs
+git commit -m "Export: write a session file atomically and never over a note the user edited" -m "Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>"
+```
+
+---
+
+### Task 6: The export service (`exportService.js`)
+
+**Files:**
+- Create: `src/features/export/exportService.js`
+- Test: `test/exportService.test.mjs`
+
+This module must not require `listenService`: `listenService` requires it when a session closes (Task 7), and a cycle would hand one of them a half-built module. Callers pass the live session id instead. The test stubs `electron`, the four repositories and `settingsService`, and writes into a real temporary folder.
+
+- [ ] **Step 1: Write the failing test**
+
+```js
+// test/exportService.test.mjs
+// exportService loads electron, four repositories and the settings service at
+// require time, so all of them are seeded into the CJS cache first. Vitest
+// runs each file in its own forked process, so the stubs leak nowhere.
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { createRequire } from 'node:module';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+const require = createRequire(import.meta.url);
+
+const stub = (name, exports) => {
+    const id = require.resolve(name);
+    require.cache[id] = { id, filename: id, loaded: true, exports };
+};
+
+const clipboard = { writeText: vi.fn() };
+const sessionRepository = { getById: vi.fn(), getLatestListen: vi.fn() };
+const sttRepository = { getAllTranscriptsBySessionId: vi.fn() };
+const askRepository = { getAllAiMessagesBySessionId: vi.fn() };
+const summaryRepository = { getSummaryBySessionId: vi.fn() };
+const settingsService = { getSettings: vi.fn(), saveSettings: vi.fn() };
+
+stub('electron', { clipboard });
+stub('../src/features/common/repositories/session', sessionRepository);
+stub('../src/features/listen/stt/repositories', sttRepository);
+stub('../src/features/ask/repositories', askRepository);
+stub('../src/features/listen/summary/repositories', summaryRepository);
+stub('../src/features/settings/settingsService', settingsService);
+
+const exportService = require('../src/features/export/exportService');
+
+const START = Date.UTC(2026, 11, 20, 19, 2, 11) / 1000;
+const SESSION = { id: 's1', title: 'Pricing changes', session_type: 'listen', started_at: START };
+const TURNS = [{ speaker: 'Me', text: 'Thanks for joining.', start_at: START + 12, started_at_ms: (START + 12) * 1000, ended_at_ms: (START + 14) * 1000 }];
+
+let dir;
+let settings;
+
+beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'epsilon-export-service-'));
+    settings = { exportAutoEnabled: true, exportFolder: dir, exportIncludeTranscript: true };
+    vi.clearAllMocks();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    sessionRepository.getById.mockImplementation(id => (id === 's1' ? SESSION : undefined));
+    sessionRepository.getLatestListen.mockReturnValue(SESSION);
+    sttRepository.getAllTranscriptsBySessionId.mockReturnValue(TURNS);
+    askRepository.getAllAiMessagesBySessionId.mockReturnValue([]);
+    summaryRepository.getSummaryBySessionId.mockReturnValue(undefined);
+    settingsService.getSettings.mockImplementation(async () => settings);
+    settingsService.saveSettings.mockResolvedValue({ success: true });
+});
+
+afterEach(() => {
+    vi.restoreAllMocks();
+    fs.rmSync(dir, { recursive: true, force: true });
+});
+
+const exported = () => fs.readdirSync(dir).filter(name => name.endsWith('.md'));
+
+describe('which session', () => {
+    it('prefers the live session and falls back to the latest listen session', async () => {
+        expect(await exportService.resolveSessionId('live')).toBe('live');
+        expect(await exportService.resolveSessionId(null)).toBe('s1');
+        sessionRepository.getLatestListen.mockReturnValue(undefined);
+        expect(await exportService.resolveSessionId(null)).toBeNull();
+    });
+});
+
+describe('copyCurrentSession', () => {
+    it('puts the document on the clipboard and names what it copied', async () => {
+        const result = await exportService.copyCurrentSession('s1');
+        expect(result.success).toBe(true);
+        expect(result.message).toMatch(/^Copied: \d{4}-\d{2}-\d{2} Pricing changes$/);
+        const text = clipboard.writeText.mock.calls[0][0];
+        expect(text).toContain('epsilon_session: "s1"');
+        expect(text).toContain('Thanks for joining.');
+    });
+
+    it('says so when there is no session at all', async () => {
+        sessionRepository.getLatestListen.mockReturnValue(undefined);
+        expect(await exportService.copyCurrentSession(null)).toEqual({ success: false, message: 'No session to export yet' });
+        expect(clipboard.writeText).not.toHaveBeenCalled();
+    });
+
+    it('says so when the session has no turns and no Ask messages', async () => {
+        sttRepository.getAllTranscriptsBySessionId.mockReturnValue([]);
+        expect(await exportService.copyCurrentSession('s1')).toEqual({ success: false, message: 'Nothing to export: this session is empty' });
+        expect(clipboard.writeText).not.toHaveBeenCalled();
+    });
+
+    it('honours the transcript setting', async () => {
+        settings.exportIncludeTranscript = false;
+        askRepository.getAllAiMessagesBySessionId.mockReturnValue([{ role: 'user', content: 'A question', sent_at: START + 5 }]);
+        await exportService.copyCurrentSession('s1');
+        const text = clipboard.writeText.mock.calls[0][0];
+        expect(text).not.toContain('## Transcript');
+        expect(text).toContain('## Ask');
+    });
+});
+
+describe('exportCurrentSession', () => {
+    it('writes into the export folder and reports the file name', async () => {
+        const result = await exportService.exportCurrentSession('s1');
+        expect(result.success).toBe(true);
+        expect(exported()).toHaveLength(1);
+        expect(result.message).toBe(`Saved: ${exported()[0]}`);
+        expect(result.path).toBe(path.join(dir, exported()[0]));
+    });
+
+    it('works without auto-export being on', async () => {
+        settings.exportAutoEnabled = false;
+        expect((await exportService.exportCurrentSession('s1')).success).toBe(true);
+    });
+
+    it('asks for a folder when none is chosen', async () => {
+        settings.exportFolder = '';
+        expect(await exportService.exportCurrentSession('s1')).toEqual({ success: false, message: 'Choose an export folder in Preferences first' });
+    });
+
+    it('reports a folder that has gone away', async () => {
+        settings.exportFolder = path.join(dir, 'gone');
+        expect(await exportService.exportCurrentSession('s1')).toEqual({ success: false, message: 'Export failed: folder not found' });
+    });
+});
+
+describe('autoExport', () => {
+    it('writes the file and records the result', async () => {
+        const result = await exportService.autoExport('s1');
+        expect(result.success).toBe(true);
+        expect(exported()).toHaveLength(1);
+        expect(settingsService.saveSettings).toHaveBeenCalledWith({
+            exportLastResult: { ok: true, path: result.path, error: '', at: expect.any(Number) },
+        });
+    });
+
+    it('does nothing when the setting is off or no folder is chosen', async () => {
+        settings.exportAutoEnabled = false;
+        expect(await exportService.autoExport('s1')).toEqual({ success: false, error: 'off' });
+        settings.exportAutoEnabled = true;
+        settings.exportFolder = '';
+        expect(await exportService.autoExport('s1')).toEqual({ success: false, error: 'off' });
+        expect(exported()).toHaveLength(0);
+        expect(settingsService.saveSettings).not.toHaveBeenCalled();
+    });
+
+    it('skips an empty session without recording a failure', async () => {
+        sttRepository.getAllTranscriptsBySessionId.mockReturnValue([]);
+        expect(await exportService.autoExport('s1')).toEqual({ success: false, error: 'empty' });
+        expect(settingsService.saveSettings).not.toHaveBeenCalled();
+    });
+
+    it('records a failed write and does not throw', async () => {
+        settings.exportFolder = path.join(dir, 'gone');
+        expect(await exportService.autoExport('s1')).toEqual({ success: false, error: 'folder not found' });
+        expect(settingsService.saveSettings).toHaveBeenCalledWith({
+            exportLastResult: { ok: false, path: '', error: 'folder not found', at: expect.any(Number) },
+        });
+    });
+
+    it('does not throw when the repositories do', async () => {
+        sessionRepository.getById.mockImplementation(() => { throw new Error('db closed'); });
+        expect(await exportService.autoExport('s1')).toEqual({ success: false, error: 'db closed' });
+    });
+});
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `npx vitest run test/exportService.test.mjs`
+Expected: FAIL with `Error: Cannot find module '../src/features/export/exportService'`
+
+- [ ] **Step 3: Write the implementation**
+
+```js
+/**
+ * Gets a session out of the app as Markdown: onto the clipboard, or into the
+ * export folder, on demand or when a listen session ends.
+ *
+ * This module must not require listenService (which requires it at close);
+ * callers pass the live session id.
+ */
+const path = require('path');
+const { clipboard } = require('electron');
+const sessionRepository = require('../common/repositories/session');
+const sttRepository = require('../listen/stt/repositories');
+const askRepository = require('../ask/repositories');
+const summaryRepository = require('../listen/summary/repositories');
+const settingsService = require('../settings/settingsService');
+const { renderSessionMarkdown, exportFileName } = require('./sessionMarkdown');
+const { writeExport } = require('./exportFiles');
+
+const MESSAGES = {
+    noSession: 'No session to export yet',
+    empty: 'Nothing to export: this session is empty',
+    noFolder: 'Choose an export folder in Preferences first',
+};
+
+function failureText(error) {
+    if (error && error.code === 'folder_missing') return 'folder not found';
+    if (error && error.code === 'too_many_collisions') return 'too many files with this name';
+    return (error && error.message) || 'unknown error';
+}
+
+/** The live listen session if there is one, else the most recent listen session. */
+async function resolveSessionId(liveSessionId) {
+    if (liveSessionId) return liveSessionId;
+    const latest = await sessionRepository.getLatestListen();
+    return latest ? latest.id : null;
+}
+
+async function loadParts(id) {
+    const session = await sessionRepository.getById(id);
+    if (!session) return null;
+    const [transcripts, aiMessages, summary] = await Promise.all([
+        sttRepository.getAllTranscriptsBySessionId(id),
+        askRepository.getAllAiMessagesBySessionId(id),
+        summaryRepository.getSummaryBySessionId(id),
+    ]);
+    return { session, transcripts: transcripts || [], aiMessages: aiMessages || [], summary: summary || null };
+}
+
+const isEmpty = parts => parts.transcripts.length === 0 && parts.aiMessages.length === 0;
+
+function render(parts, settings) {
+    const options = {
+        now: new Date(),
+        // Local time as it was when the session started, so a DST change in between cannot move the date.
+        utcOffsetMinutes: -new Date((Number(parts.session.started_at) || 0) * 1000).getTimezoneOffset(),
+        includeTranscript: settings.exportIncludeTranscript !== false,
+    };
+    return {
+        markdown: renderSessionMarkdown(parts, options),
+        fileName: exportFileName(parts.session, parts.summary, options),
+    };
+}
+
+/** @returns {Promise<{ message: string } | { id: string, settings: object, markdown: string, fileName: string }>} */
+async function prepare(liveSessionId) {
+    const id = await resolveSessionId(liveSessionId);
+    if (!id) return { message: MESSAGES.noSession };
+    const parts = await loadParts(id);
+    if (!parts) return { message: MESSAGES.noSession };
+    if (isEmpty(parts)) return { message: MESSAGES.empty };
+    const settings = await settingsService.getSettings();
+    return { id, settings, ...render(parts, settings) };
+}
+
+/** Palette: "Copy session as Markdown". */
+async function copyCurrentSession(liveSessionId) {
+    try {
+        const ready = await prepare(liveSessionId);
+        if (ready.message) return { success: false, message: ready.message };
+        clipboard.writeText(ready.markdown);
+        return { success: true, message: `Copied: ${ready.fileName.replace(/\.md$/, '')}` };
+    } catch (error) {
+        console.error('[Export] copy failed:', error);
+        return { success: false, message: `Copy failed: ${failureText(error)}` };
+    }
+}
+
+/** Palette: "Export session to folder". */
+async function exportCurrentSession(liveSessionId) {
+    try {
+        const ready = await prepare(liveSessionId);
+        if (ready.message) return { success: false, message: ready.message };
+        if (!ready.settings.exportFolder) return { success: false, message: MESSAGES.noFolder };
+        const written = await writeExport(ready.settings.exportFolder, ready.fileName, ready.markdown, ready.id);
+        return { success: true, message: `Saved: ${path.basename(written.path)}`, path: written.path };
+    } catch (error) {
+        console.error('[Export] export failed:', error);
+        return { success: false, message: `Export failed: ${failureText(error)}` };
+    }
+}
+
+/**
+ * Called when a listen session ends. Does nothing unless the user turned
+ * auto-export on and chose a folder. Records what happened for the
+ * preferences page. Never throws.
+ */
+async function autoExport(id) {
+    let attempted = false;
+    try {
+        const settings = await settingsService.getSettings();
+        if (!settings.exportAutoEnabled || !settings.exportFolder) return { success: false, error: 'off' };
+        const parts = await loadParts(id);
+        if (!parts || isEmpty(parts)) return { success: false, error: 'empty' };
+        attempted = true;
+        const { markdown, fileName } = render(parts, settings);
+        const written = await writeExport(settings.exportFolder, fileName, markdown, id);
+        await settingsService.saveSettings({ exportLastResult: { ok: true, path: written.path, error: '', at: Date.now() } });
+        return { success: true, path: written.path };
+    } catch (error) {
+        console.error('[Export] auto-export failed:', error);
+        const text = failureText(error);
+        if (attempted) {
+            try {
+                await settingsService.saveSettings({ exportLastResult: { ok: false, path: '', error: text, at: Date.now() } });
+            } catch (saveError) {
+                console.error('[Export] could not record the failure:', saveError);
+            }
+        }
+        return { success: false, error: text };
+    }
+}
+
+module.exports = { resolveSessionId, loadParts, copyCurrentSession, exportCurrentSession, autoExport, MESSAGES };
+```
+
+- [ ] **Step 4: Run the test to verify it passes**
+
+Run: `npx vitest run test/exportService.test.mjs`
+Expected: PASS, `Tests  14 passed (14)`
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/features/export/exportService.js test/exportService.test.mjs
+git commit -m "Export: copy a session, write it to the export folder, or auto-export it" -m "Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>"
+```
+
+---
+
+### Task 7: `listenService` saves turn times, then titles and exports a session when it closes
+
+**Files:**
+- Modify: `src/features/listen/listenService.js`
+- Test: `test/listenServiceFinish.test.mjs`
+
+`closeSession()` runs on Stop, on a capture failure, and inside the app's `before-quit` handler. It must never fail or hang because of the export, so `finishSession` catches everything and stops waiting for the export after 3 seconds. Order inside `closeSession` matters: the STT sessions close first (Task 2 makes that flush a pending turn), then the close waits for every turn save still in flight, and only then is the session id cleared. `saveConversationTurn` refuses to save without a session id.
+
+- [ ] **Step 1: Write the failing test**
+
+```js
+// test/listenServiceFinish.test.mjs
+// listenService loads electron, the model-state store and three repositories
+// at require time, and requires exportService when a session closes. All are
+// seeded into the CJS cache first. Vitest runs each file in its own process.
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
+
+const stub = (name, exports) => {
+    const id = require.resolve(name);
+    require.cache[id] = { id, filename: id, loaded: true, exports };
+};
+
+const fakeWindow = () => ({ isDestroyed: () => false, webContents: { send: vi.fn() } });
+const sessionRepository = { setAuthService() {}, getById: vi.fn(), updateTitle: vi.fn(), end: vi.fn(), touch: vi.fn(), getOrCreateActive: vi.fn() };
+const sttRepository = { addTranscript: vi.fn() };
+const summaryRepository = { getSummaryBySessionId: vi.fn(), saveSummary: vi.fn() };
+const exportService = { autoExport: vi.fn() };
+
+stub('electron', {
+    BrowserWindow: { getAllWindows: () => [] },
+    ipcMain: { handle() {}, on() {} },
+    app: { isPackaged: false, getPath: () => '/tmp', on() {} },
+});
+stub('../src/features/common/services/modelStateService', { getCurrentModelInfo: async () => null });
+stub('../src/window/windowManager', {
+    windowPool: new Map([['listen', fakeWindow()], ['header', fakeWindow()]]),
+    ensureFeatureWindow: async () => fakeWindow(),
+});
+stub('../src/features/common/repositories/session', sessionRepository);
+stub('../src/features/listen/stt/repositories', sttRepository);
+stub('../src/features/listen/summary/repositories', summaryRepository);
+stub('../src/features/export/exportService', exportService);
+
+const listenService = require('../src/features/listen/listenService');
+
+const TOPIC_SUMMARY = { text: '**Summary Overview**\n- a point\n\n**Key Topic: Pricing changes**\n- a bullet' };
+
+beforeEach(() => {
+    vi.clearAllMocks();
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    listenService.sttService.closeSessions = vi.fn(async () => {});
+    listenService.stopMacOSAudioCapture = vi.fn(async () => {});
+    listenService.summaryService.addConversationTurn = vi.fn();
+    listenService.turnSaves = Promise.resolve();
+    listenService.currentSessionId = 's1';
+    sessionRepository.getById.mockReturnValue({ id: 's1', title: 'Session @ 2:02:11 PM' });
+    summaryRepository.getSummaryBySessionId.mockReturnValue(TOPIC_SUMMARY);
+    exportService.autoExport.mockResolvedValue({ success: true, path: '/vault/2026-12-20 Pricing changes.md' });
+});
+
+afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+});
+
+describe('listenService: a completed turn', () => {
+    it('is saved with the times the STT service reports', async () => {
+        listenService.sttService.onTranscriptionComplete('Me', ' hello there ', { startedAtMs: 1000, endedAtMs: 1800 });
+        await listenService.turnSaves;
+        expect(sttRepository.addTranscript).toHaveBeenCalledWith({
+            sessionId: 's1', speaker: 'Me', text: 'hello there', startedAtMs: 1000, endedAtMs: 1800,
+        });
+    });
+
+    it('is still saved when the caller has no times', async () => {
+        await listenService.handleTranscriptionComplete('Them', 'hi');
+        expect(sttRepository.addTranscript).toHaveBeenCalledWith({
+            sessionId: 's1', speaker: 'Them', text: 'hi', startedAtMs: undefined, endedAtMs: undefined,
+        });
+    });
+});
+
+describe('listenService: closing a session', () => {
+    it('ends it, titles it from the summary topic, then auto-exports it', async () => {
+        expect(await listenService.closeSession()).toEqual({ success: true });
+        expect(sessionRepository.end).toHaveBeenCalledWith('s1');
+        expect(sessionRepository.updateTitle).toHaveBeenCalledWith('s1', 'Pricing changes');
+        expect(exportService.autoExport).toHaveBeenCalledWith('s1');
+        expect(sessionRepository.updateTitle.mock.invocationCallOrder[0])
+            .toBeLessThan(exportService.autoExport.mock.invocationCallOrder[0]);
+        expect(listenService.currentSessionId).toBeNull();
+    });
+
+    it('waits for a turn that is still being saved before it ends the session', async () => {
+        let saved;
+        listenService.turnSaves = new Promise(resolve => { saved = resolve; });
+        const closing = listenService.closeSession();
+        await new Promise(r => setTimeout(r, 0));
+        expect(sessionRepository.end).not.toHaveBeenCalled();
+        saved();
+        await closing;
+        expect(sessionRepository.end).toHaveBeenCalledWith('s1');
+    });
+
+    it('waits for every turn still being saved, not only the newest', async () => {
+        let finishFirst;
+        sessionRepository.touch.mockImplementationOnce(() => new Promise(resolve => { finishFirst = resolve; }));
+        listenService.sttService.onTranscriptionComplete('Me', 'a slow save', {});
+        listenService.sttService.onTranscriptionComplete('Them', 'a quick save', {});
+        const closing = listenService.closeSession();
+        await new Promise(r => setTimeout(r, 0));
+        expect(sessionRepository.end).not.toHaveBeenCalled();
+        finishFirst();
+        await closing;
+        expect(sttRepository.addTranscript).toHaveBeenCalledTimes(2);
+        expect(sessionRepository.end).toHaveBeenCalledWith('s1');
+    });
+
+    it('leaves a title the session already has', async () => {
+        sessionRepository.getById.mockReturnValue({ id: 's1', title: 'Weekly sync' });
+        await listenService.closeSession();
+        expect(sessionRepository.updateTitle).not.toHaveBeenCalled();
+        expect(exportService.autoExport).toHaveBeenCalledWith('s1');
+    });
+
+    it('keeps the placeholder when there is no summary to take a topic from', async () => {
+        summaryRepository.getSummaryBySessionId.mockReturnValue(undefined);
+        await listenService.closeSession();
+        expect(sessionRepository.updateTitle).not.toHaveBeenCalled();
+    });
+
+    it('does nothing after the close when no session was open', async () => {
+        listenService.currentSessionId = null;
+        expect(await listenService.closeSession()).toEqual({ success: true });
+        expect(sessionRepository.end).not.toHaveBeenCalled();
+        expect(exportService.autoExport).not.toHaveBeenCalled();
+    });
+
+    it('still succeeds when titling and the export both fail', async () => {
+        sessionRepository.getById.mockImplementation(() => { throw new Error('db closed'); });
+        exportService.autoExport.mockRejectedValue(new Error('disk full'));
+        expect(await listenService.closeSession()).toEqual({ success: true });
+        expect(exportService.autoExport).toHaveBeenCalledWith('s1');
+    });
+
+    it('stops waiting for the export after 3 seconds', async () => {
+        vi.useFakeTimers();
+        exportService.autoExport.mockReturnValue(new Promise(() => {}));
+        let done = false;
+        const closing = listenService.closeSession().then(result => { done = true; return result; });
+        await vi.advanceTimersByTimeAsync(2999);
+        expect(done).toBe(false);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(await closing).toEqual({ success: true });
+    });
+});
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `npx vitest run test/listenServiceFinish.test.mjs`
+Expected: FAIL, `Tests  7 failed | 3 passed (10)`
+
+- [ ] **Step 3: Add the requires, the timeout and the pending-saves field**
+
+In `src/features/listen/listenService.js`, find:
+
+```js
+const sttRepository = require('./stt/repositories');
+```
+
+Replace with:
+
+```js
+const sttRepository = require('./stt/repositories');
+const summaryRepository = require('./summary/repositories');
+const { topicFromSummaryText, isPlaceholderTitle } = require('../export/sessionMarkdown');
+```
+
+In `src/features/listen/listenService.js`, find:
+
+```js
+class ListenService {
+```
+
+Replace with:
+
+```js
+// How long closing a session waits for the auto-export before moving on.
+const FINISH_EXPORT_TIMEOUT_MS = 3000;
+
+class ListenService {
+```
+
+In `src/features/listen/listenService.js`, find:
+
+```js
+        this.isInitializingSession = false;
+        this.captureFailing = false;
+```
+
+Replace with:
+
+```js
+        this.isInitializingSession = false;
+        this.captureFailing = false;
+        // Settles once every completed turn so far is in the database; closeSession waits for it.
+        this.turnSaves = Promise.resolve();
+```
+
+- [ ] **Step 4: Carry the turn times from the STT callback to the repository**
+
+In `src/features/listen/listenService.js`, find:
+
+```js
+            onTranscriptionComplete: (speaker, text) => {
+                this.handleTranscriptionComplete(speaker, text);
+            },
+```
+
+Replace with:
+
+```js
+            onTranscriptionComplete: (speaker, text, timing) => {
+                const save = this.handleTranscriptionComplete(speaker, text, timing).catch(error => {
+                    console.error('[ListenService] Failed to handle a completed turn:', error);
+                });
+                this.turnSaves = Promise.all([this.turnSaves, save]);
+            },
+```
+
+In `src/features/listen/listenService.js`, find:
+
+```js
+    async handleTranscriptionComplete(speaker, text) {
+```
+
+Replace with:
+
+```js
+    async handleTranscriptionComplete(speaker, text, timing) {
+```
+
+In `src/features/listen/listenService.js`, find:
+
+```js
+        await this.saveConversationTurn(speaker, text);
+```
+
+Replace with:
+
+```js
+        await this.saveConversationTurn(speaker, text, timing);
+```
+
+In `src/features/listen/listenService.js`, find:
+
+```js
+    async saveConversationTurn(speaker, transcription) {
+```
+
+Replace with:
+
+```js
+    async saveConversationTurn(speaker, transcription, timing = {}) {
+```
+
+In `src/features/listen/listenService.js`, find:
+
+```js
+                text: transcription.trim(),
+```
+
+Replace with:
+
+```js
+                text: transcription.trim(),
+                startedAtMs: timing.startedAtMs,
+                endedAtMs: timing.endedAtMs,
+```
+
+- [ ] **Step 5: Make `closeSession` wait for turn saves and call `finishSession`**
+
+In `src/features/listen/listenService.js`, find:
+
+```js
+            await this.sttService.closeSessions();
+```
+
+Replace with:
+
+```js
+            await this.sttService.closeSessions();
+            // closeSessions flushes turns still waiting on the debounce. Let them reach the database.
+            await this.turnSaves;
+```
+
+In `src/features/listen/listenService.js`, find:
+
+```js
+            if (this.currentSessionId) {
+                await sessionRepository.end(this.currentSessionId);
+                console.log(`[DB] Session ${this.currentSessionId} ended.`);
+            }
+```
+
+Replace with:
+
+```js
+            const endedSessionId = this.currentSessionId;
+            if (endedSessionId) {
+                await sessionRepository.end(endedSessionId);
+                console.log(`[DB] Session ${endedSessionId} ended.`);
+            }
+```
+
+In `src/features/listen/listenService.js`, find:
+
+```js
+            console.log('Listen service session closed.');
+```
+
+Replace with:
+
+```js
+            // Title and auto-export come last and cannot fail the close.
+            if (endedSessionId) await this.finishSession(endedSessionId);
+
+            console.log('Listen service session closed.');
+```
+
+- [ ] **Step 6: Add `finishSession`**
+
+In `src/features/listen/listenService.js`, find:
+
+```js
+    getCurrentSessionData() {
+```
+
+Replace with:
+
+```js
+    /**
+     * After a session ends: give it a real title, then auto-export it.
+     * Never throws, and never waits more than FINISH_EXPORT_TIMEOUT_MS for the export.
+     */
+    async finishSession(sessionId) {
+        try {
+            const session = await sessionRepository.getById(sessionId);
+            if (session && isPlaceholderTitle(session.title)) {
+                const summary = await summaryRepository.getSummaryBySessionId(sessionId);
+                const topic = topicFromSummaryText(summary && summary.text);
+                if (topic) await sessionRepository.updateTitle(sessionId, topic);
+            }
+        } catch (error) {
+            console.error('[ListenService] Could not title the session:', error);
+        }
+
+        let timer = null;
+        try {
+            // Required here, not at the top: exportService pulls in the settings service.
+            const exportService = require('../export/exportService');
+            const timeout = new Promise(resolve => {
+                timer = setTimeout(() => resolve({ success: false, error: 'timeout' }), FINISH_EXPORT_TIMEOUT_MS);
+            });
+            const result = await Promise.race([exportService.autoExport(sessionId), timeout]);
+            if (result && result.success) console.log(`[ListenService] Session exported to ${result.path}`);
+            else if (result && result.error === 'timeout') console.warn('[ListenService] Auto-export is taking too long; not waiting for it.');
+        } catch (error) {
+            console.error('[ListenService] Auto-export failed:', error);
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
+    getCurrentSessionData() {
+```
+
+- [ ] **Step 7: Run the tests to verify they pass**
+
+Run: `npx vitest run test/listenServiceFinish.test.mjs test/listenServiceCapture.test.mjs`
+Expected: PASS, `Test Files  2 passed (2)`, `Tests  14 passed (14)`
+
+- [ ] **Step 8: Commit**
+
+```bash
+git add src/features/listen/listenService.js test/listenServiceFinish.test.mjs
+git commit -m "Listen: when a session closes, save pending turns, title it from the summary topic and auto-export it" -m "The export is awaited for at most 3 seconds, so Stop and quit cannot hang on a slow folder, and a quit cannot beat the write." -m "Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>"
+```
+
+---
+
+### Task 8: Palette-only commands (`PALETTE_COMMANDS`)
+
+**Files:**
+- Modify: `src/features/shortcuts/actions.js` (has the user's uncommitted edits)
+- Modify: `test/shortcutActions.test.mjs` (has the user's uncommitted edits)
+
+Every row in `ACTIONS` must have a `Cmd+`/`Ctrl+` default and gets a global shortcut, which takes that key from every other app. The export commands do not deserve a global key, so they go in a separate list that only the palette reads. `defaultKeybinds` and `shortcutRows` read `ACTIONS` and therefore never see them.
+
+- [ ] **Step 1: Snapshot both files before touching them**
+
+The snapshots are what lets Step 6 stage this task's lines without the user's.
+
+```bash
+SNAP="${TMPDIR:-/tmp}/epsilon-export-plan"; mkdir -p "$SNAP"
+cp src/features/shortcuts/actions.js "$SNAP/actions.js.before"
+cp test/shortcutActions.test.mjs "$SNAP/shortcutActions.test.mjs.before"
+```
+
+- [ ] **Step 2: Write the failing tests**
+
+Add this to the end of `test/shortcutActions.test.mjs`, after a blank line. It uses `paletteItems`, `defaultKeybinds`, `filterActions`, `ACTIONS` and `require`, which the file already has at the top.
+
+```js
+describe('palette-only commands', () => {
+    const { PALETTE_COMMANDS, shortcutRows } = require('../src/features/shortcuts/actions');
+
+    it('are listed in the palette after the actions, with no accelerator', () => {
+        const items = paletteItems({ copySessionMarkdown: 'Cmd+Shift+M' });
+        const ids = items.map(i => i.id);
+        expect(ids.slice(-2)).toEqual(['copySessionMarkdown', 'exportSession']);
+        expect(items.find(i => i.id === 'copySessionMarkdown')).toEqual({
+            id: 'copySessionMarkdown', label: 'Copy session as Markdown', accelerator: '', feedback: true,
+        });
+        expect(items.find(i => i.id === 'exportSession').feedback).toBe(true);
+    });
+
+    it('get no global shortcut and no row in the shortcut editor', () => {
+        for (const platform of ['darwin', 'win32']) {
+            const defaults = defaultKeybinds(platform);
+            const rows = shortcutRows({}, platform).map(r => r.id);
+            for (const command of PALETTE_COMMANDS) {
+                expect(defaults).not.toHaveProperty(command.id);
+                expect(rows).not.toContain(command.id);
+            }
+        }
+    });
+
+    it('do not reuse an action id', () => {
+        const ids = [...ACTIONS, ...PALETTE_COMMANDS].map(a => a.id);
+        expect(new Set(ids).size).toBe(ids.length);
+    });
+
+    it('can be found by typing', () => {
+        expect(filterActions(paletteItems(), 'export').map(i => i.id)).toEqual(['exportSession']);
+        expect(filterActions(paletteItems(), 'markdown').map(i => i.id)).toEqual(['copySessionMarkdown']);
+    });
+});
+```
+
+- [ ] **Step 3: Run the test to verify it fails**
+
+Run: `npx vitest run test/shortcutActions.test.mjs`
+Expected: FAIL with 4 failed tests, all under `palette-only commands`, one of them `TypeError: PALETTE_COMMANDS is not iterable`. Every other test in the file passes (`Tests  4 failed | 12 passed (16)` on 2026-12-20).
+
+- [ ] **Step 4: Add the list, list it in the palette, export it**
+
+In `src/features/shortcuts/actions.js`, find:
+
+```js
+function platformKey(platform) {
+```
+
+Replace with:
+
+```js
+/**
+ * Commands that exist only in the palette. They have no accelerator, so they
+ * register no global shortcut and do not appear in the shortcut editor.
+ * `feedback: true` keeps the palette open to show what the command did.
+ *
+ * @typedef {object} PaletteCommand
+ * @property {string} id
+ * @property {string} label
+ * @property {boolean} [feedback=false]
+ */
+
+/** @type {PaletteCommand[]} */
+const PALETTE_COMMANDS = [
+    { id: 'copySessionMarkdown', label: 'Copy session as Markdown', feedback: true },
+    { id: 'exportSession',       label: 'Export session to folder', feedback: true },
+];
+
+function platformKey(platform) {
+```
+
+In `src/features/shortcuts/actions.js`, find:
+
+```js
+    return ACTIONS
+        .filter(a => a.inPalette !== false)
+        .map(a => ({ id: a.id, label: a.label, accelerator: keybinds[a.id] || '' }));
+```
+
+Replace with:
+
+```js
+    const actions = ACTIONS
+        .filter(a => a.inPalette !== false)
+        .map(a => ({ id: a.id, label: a.label, accelerator: keybinds[a.id] || '' }));
+    const commands = PALETTE_COMMANDS
+        .map(c => ({ id: c.id, label: c.label, accelerator: '', feedback: Boolean(c.feedback) }));
+    return [...actions, ...commands];
+```
+
+In `src/features/shortcuts/actions.js`, find:
+
+```js
+module.exports = { ACTIONS, CORE_ORDER, defaultKeybinds, migrateKeybinds, shortcutRows, labelFor, paletteItems, filterActions };
+```
+
+Replace with:
+
+```js
+module.exports = { ACTIONS, PALETTE_COMMANDS, CORE_ORDER, defaultKeybinds, migrateKeybinds, shortcutRows, labelFor, paletteItems, filterActions };
+```
+
+- [ ] **Step 5: Run the shortcut tests to verify they pass**
+
+Run: `npx vitest run test/shortcutActions.test.mjs test/shortcutParity.test.mjs test/shortcutEditor.test.mjs`
+Expected: PASS, `Test Files  3 passed (3)`, `Tests  47 passed (47)`
+
+- [ ] **Step 6: Stage only this task's lines, check, commit**
+
+```bash
+SNAP="${TMPDIR:-/tmp}/epsilon-export-plan"
+diff -u --label a/src/features/shortcuts/actions.js --label b/src/features/shortcuts/actions.js "$SNAP/actions.js.before" src/features/shortcuts/actions.js | git apply --cached -
+diff -u --label a/test/shortcutActions.test.mjs --label b/test/shortcutActions.test.mjs "$SNAP/shortcutActions.test.mjs.before" test/shortcutActions.test.mjs | git apply --cached -
+git diff --cached --stat
+git diff --cached | grep -c "resumeChat"
+```
+
+Expected: the stat lists exactly `src/features/shortcuts/actions.js` and `test/shortcutActions.test.mjs`, and the last line is `0`.
+
+If `git apply` prints an error, nothing was staged. It means an uncommitted edit of the user's sits within three lines of this task's change. Stop and tell the user; do not work around it.
+
+```bash
+git commit -m "Shortcuts: palette-only commands for copying and exporting a session" -m "Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>"
+git status --short -- src/features/shortcuts/actions.js test/shortcutActions.test.mjs
+```
+
+Expected: both files still show ` M`. What remains unstaged is the user's own work.
+
+---
+
+### Task 9: Command handlers and a result from `runAction`
+
+**Files:**
+- Modify: `src/features/shortcuts/shortcutsService.js` (has the user's uncommitted edits)
+- Test: `test/shortcutsRunAction.test.mjs`
+
+`runAction(id)` is what the palette calls over IPC. Today it discards whatever the handler returns and answers `{ success: true }`. The two new handlers return `{ success, message }` from `exportService`, and `runAction` now hands that back so the palette can show it. `exportService` and `listenService` are required inside the handlers: `shortcutsService` is loaded while `windowManager` is still loading, before either of them can load.
+
+- [ ] **Step 1: Snapshot the file before touching it**
+
+```bash
+SNAP="${TMPDIR:-/tmp}/epsilon-export-plan"; mkdir -p "$SNAP"
+cp src/features/shortcuts/shortcutsService.js "$SNAP/shortcutsService.js.before"
+```
+
+- [ ] **Step 2: Write the failing test**
+
+```js
+// test/shortcutsRunAction.test.mjs
+// shortcutsService loads electron, its repository and the ask service at
+// require time, and requires the export and listen services when a palette
+// command runs. All are seeded into the CJS cache first.
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
+
+const stub = (name, exports) => {
+    const id = require.resolve(name);
+    require.cache[id] = { id, filename: id, loaded: true, exports };
+};
+
+const askService = { startNewChat: vi.fn(async () => {}) };
+const exportService = { copyCurrentSession: vi.fn(), exportCurrentSession: vi.fn() };
+const listenService = { currentSessionId: 'live-1' };
+
+stub('electron', { globalShortcut: { register() {}, unregisterAll() {} }, screen: { getAllDisplays: () => [] } });
+stub('../src/features/shortcuts/repositories', { getAllKeybinds: async () => [], upsertKeybinds: async () => {} });
+stub('../src/features/ask/askService', askService);
+stub('../src/features/export/exportService', exportService);
+stub('../src/features/listen/listenService', listenService);
+
+const shortcutsService = require('../src/features/shortcuts/shortcutsService');
+
+beforeEach(() => {
+    vi.clearAllMocks();
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    listenService.currentSessionId = 'live-1';
+});
+
+describe('shortcutsService.runAction', () => {
+    it('copies the live session and hands back what the export service said', async () => {
+        exportService.copyCurrentSession.mockResolvedValue({ success: true, message: 'Copied: 2026-12-20 Pricing changes' });
+        expect(await shortcutsService.runAction('copySessionMarkdown')).toEqual({ success: true, message: 'Copied: 2026-12-20 Pricing changes' });
+        expect(exportService.copyCurrentSession).toHaveBeenCalledWith('live-1');
+    });
+
+    it('exports with no live session by passing null, so the latest one is used', async () => {
+        listenService.currentSessionId = null;
+        exportService.exportCurrentSession.mockResolvedValue({ success: false, message: 'Choose an export folder in Preferences first' });
+        expect(await shortcutsService.runAction('exportSession')).toEqual({ success: false, message: 'Choose an export folder in Preferences first' });
+        expect(exportService.exportCurrentSession).toHaveBeenCalledWith(null);
+    });
+
+    it('reports plain success for an action whose handler returns nothing', async () => {
+        expect(await shortcutsService.runAction('newChat')).toEqual({ success: true });
+        expect(askService.startNewChat).toHaveBeenCalledTimes(1);
+    });
+
+    it('reports an unknown id and a handler that throws', async () => {
+        expect(await shortcutsService.runAction('nope')).toEqual({ success: false, error: 'Unknown action: nope' });
+        exportService.copyCurrentSession.mockRejectedValue(new Error('boom'));
+        expect(await shortcutsService.runAction('copySessionMarkdown')).toEqual({ success: false, error: 'boom' });
+    });
+});
+```
+
+- [ ] **Step 3: Run the test to verify it fails**
+
+Run: `npx vitest run test/shortcutsRunAction.test.mjs`
+Expected: FAIL, `Tests  3 failed | 1 passed (4)`
+
+- [ ] **Step 4: Add the two handlers and return their result**
+
+In `src/features/shortcuts/shortcutsService.js`, find:
+
+```js
+            case 'nextResponse':
+                callback = () => sendToRenderer('navigate-next-response');
+                break;
+```
+
+Replace with:
+
+```js
+            case 'nextResponse':
+                callback = () => sendToRenderer('navigate-next-response');
+                break;
+            // Palette-only commands. Both services are required here, not at the
+            // top, like settingsService above: they load after this module.
+            case 'copySessionMarkdown':
+                callback = () => {
+                    const exportService = require('../export/exportService');
+                    const listenService = require('../listen/listenService');
+                    return exportService.copyCurrentSession(listenService.currentSessionId);
+                };
+                break;
+            case 'exportSession':
+                callback = () => {
+                    const exportService = require('../export/exportService');
+                    const listenService = require('../listen/listenService');
+                    return exportService.exportCurrentSession(listenService.currentSessionId);
+                };
+                break;
+```
+
+In `src/features/shortcuts/shortcutsService.js`, find:
+
+```js
+            await handler();
+            return { success: true };
+```
+
+Replace with:
+
+```js
+            // A command that reports back returns { success, message }; the palette shows it.
+            const result = await handler();
+            if (result && typeof result === 'object' && typeof result.success === 'boolean') return result;
+            return { success: true };
+```
+
+- [ ] **Step 5: Run the test to verify it passes**
+
+Run: `npx vitest run test/shortcutsRunAction.test.mjs`
+Expected: PASS, `Tests  4 passed (4)`
+
+- [ ] **Step 6: Stage only this task's lines, check, commit**
+
+```bash
+SNAP="${TMPDIR:-/tmp}/epsilon-export-plan"
+diff -u --label a/src/features/shortcuts/shortcutsService.js --label b/src/features/shortcuts/shortcutsService.js "$SNAP/shortcutsService.js.before" src/features/shortcuts/shortcutsService.js | git apply --cached -
+git add test/shortcutsRunAction.test.mjs
+git diff --cached --stat
+git diff --cached | grep -c "resumeChat"
+```
+
+Expected: the stat lists exactly `src/features/shortcuts/shortcutsService.js` and `test/shortcutsRunAction.test.mjs`, and the last line is `0`. If `git apply` prints an error, stop and tell the user, as in Task 8.
+
+```bash
+git commit -m "Shortcuts: run the two export commands and return what they report" -m "Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>"
+```
+
+---
+
+### Task 10: The palette shows what a command did
+
+**Files:**
+- Create: `src/features/shortcuts/paletteFeedback.js`
+- Modify: `src/ui/palette/PaletteView.js`
+- Test: `test/paletteFeedback.test.mjs`
+
+Today the palette closes first and runs the action second, so an action has nowhere to report. For an item with `feedback: true` it now runs the action first, replaces the list with one line for 1.2 seconds, then closes; any key closes it sooner. Other items behave exactly as before. The overlay has no toast, and a system notification would show on a shared screen, which is why the line lives in the palette.
+
+There is no DOM test harness in this repository, so `PaletteView.js` itself is covered by the build in Step 6 and the manual check in Task 13. The wording lives in a pure helper, which is tested.
+
+- [ ] **Step 1: Write the failing test**
+
+```js
+import { describe, it, expect } from 'vitest';
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
+const { feedbackText } = require('../src/features/shortcuts/paletteFeedback');
+
+describe('feedbackText', () => {
+    it('prefers the message, then the error', () => {
+        expect(feedbackText({ success: true, message: 'Copied: 2026-12-20 Pricing changes' })).toBe('Copied: 2026-12-20 Pricing changes');
+        expect(feedbackText({ success: false, message: 'No session to export yet' })).toBe('No session to export yet');
+        expect(feedbackText({ success: false, error: 'Unknown action: nope' })).toBe('Unknown action: nope');
+    });
+
+    it('never shows an empty line', () => {
+        expect(feedbackText({ success: true })).toBe('Done');
+        expect(feedbackText({ success: false })).toBe('Something went wrong');
+        expect(feedbackText(null)).toBe('Something went wrong');
+        expect(feedbackText(undefined)).toBe('Something went wrong');
+    });
+});
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `npx vitest run test/paletteFeedback.test.mjs`
+Expected: FAIL with `Error: Cannot find module '../src/features/shortcuts/paletteFeedback'`
+
+- [ ] **Step 3: Write the helper**
+
+```js
+/**
+ * The line the palette shows after a command that reports back.
+ *
+ * Pure, so the wording is tested. Plain CommonJS: the renderer bundle and the
+ * tests both load it.
+ *
+ * @param {{success?: boolean, message?: string, error?: string}|null|undefined} result  what `shortcut:runAction` returned
+ * @returns {string}
+ */
+function feedbackText(result) {
+    if (result && typeof result.message === 'string' && result.message) return result.message;
+    if (result && typeof result.error === 'string' && result.error) return result.error;
+    return result && result.success ? 'Done' : 'Something went wrong';
+}
+
+module.exports = { feedbackText };
+```
+
+- [ ] **Step 4: Run the test to verify it passes**
+
+Run: `npx vitest run test/paletteFeedback.test.mjs`
+Expected: PASS, `Tests  2 passed (2)`
+
+- [ ] **Step 5: Show the result in `PaletteView.js`**
+
+In `src/ui/palette/PaletteView.js`, find:
+
+```js
+import { accelGlyphs } from '../../features/shortcuts/accelerator.js';
+```
+
+Replace with:
+
+```js
+import { accelGlyphs } from '../../features/shortcuts/accelerator.js';
+import { feedbackText } from '../../features/shortcuts/paletteFeedback.js';
+```
+
+In `src/ui/palette/PaletteView.js`, find:
+
+```js
+/** The command palette: one search field over the shortcut table. */
+```
+
+Replace with:
+
+```js
+/** How long the result of a command stays on screen before the palette closes. */
+const NOTICE_MS = 1200;
+
+/** The command palette: one search field over the shortcut table. */
+```
+
+In `src/ui/palette/PaletteView.js`, find:
+
+```js
+        .empty { padding: 20px; text-align: center; font-size: 13px; color: var(--text-2); }
+```
+
+Replace with:
+
+```js
+        .empty { padding: 20px; text-align: center; font-size: 13px; color: var(--text-2); }
+        .notice { padding: 20px; text-align: center; font-size: 13px; color: var(--text); }
+```
+
+In `src/ui/palette/PaletteView.js`, find:
+
+```js
+        selectedIndex: { type: Number, state: true },
+    };
+```
+
+Replace with:
+
+```js
+        selectedIndex: { type: Number, state: true },
+        notice: { type: String, state: true },
+    };
+```
+
+In `src/ui/palette/PaletteView.js`, find:
+
+```js
+        this.selectedIndex = 0;
+        this._onLoad = (_event, items) => {
+            this.items = Array.isArray(items) ? items : [];
+```
+
+Replace with:
+
+```js
+        this.selectedIndex = 0;
+        this.notice = '';
+        this._busy = false;
+        this._noticeTimer = null;
+        this._onLoad = (_event, items) => {
+            this._clearNotice();
+            this.items = Array.isArray(items) ? items : [];
+```
+
+In `src/ui/palette/PaletteView.js`, find:
+
+```js
+        window.removeEventListener('focus', this._onWindowFocus);
+    }
+```
+
+Replace with:
+
+```js
+        window.removeEventListener('focus', this._onWindowFocus);
+        this._clearNotice();
+    }
+```
+
+In `src/ui/palette/PaletteView.js`, find:
+
+```js
+    _close() {
+        window.api?.palette?.close();
+    }
+
+    async _run(item) {
+        if (!item) return;
+        this._close();
+        try {
+            await window.api?.palette?.runAction(item.id);
+        } catch (error) {
+            console.error('[PaletteView] runAction failed:', error);
+        }
+    }
+```
+
+Replace with:
+
+```js
+    _clearNotice() {
+        clearTimeout(this._noticeTimer);
+        this._noticeTimer = null;
+        this._busy = false;
+        this.notice = '';
+    }
+
+    _close() {
+        clearTimeout(this._noticeTimer);
+        this._noticeTimer = null;
+        window.api?.palette?.close();
+    }
+
+    async _run(item) {
+        if (!item || this._busy || this.notice) return;
+        if (!item.feedback) {
+            this._close();
+            try {
+                await window.api?.palette?.runAction(item.id);
+            } catch (error) {
+                console.error('[PaletteView] runAction failed:', error);
+            }
+            return;
+        }
+        // A command that reports back: stay open just long enough to show what it did.
+        this._busy = true;
+        let result = null;
+        try {
+            result = await window.api?.palette?.runAction(item.id);
+        } catch (error) {
+            console.error('[PaletteView] runAction failed:', error);
+        }
+        if (!this._busy) return; // the palette was closed or reopened while the command ran
+        this._busy = false;
+        this.notice = feedbackText(result);
+        this._noticeTimer = setTimeout(() => this._close(), NOTICE_MS);
+    }
+```
+
+In `src/ui/palette/PaletteView.js`, find:
+
+```js
+    _onKeyDown(e) {
+        const items = this.visibleItems;
+```
+
+Replace with:
+
+```js
+    _onKeyDown(e) {
+        if (this.notice) {
+            // Any key dismisses the result.
+            e.preventDefault();
+            this._close();
+            return;
+        }
+        const items = this.visibleItems;
+```
+
+In `src/ui/palette/PaletteView.js`, find:
+
+```js
+                    ${items.length === 0
+                        ? html`<div class="empty">No matching actions</div>`
+```
+
+Replace with:
+
+```js
+                    ${this.notice
+                        ? html`<div class="notice" role="status">${this.notice}</div>`
+                        : items.length === 0
+                        ? html`<div class="empty">No matching actions</div>`
+```
+
+- [ ] **Step 6: Build the renderer**
+
+Run: `node build.js`
+Expected: `✅ Renderer builds successful!`
+
+- [ ] **Step 7: Commit**
+
+```bash
+git add src/features/shortcuts/paletteFeedback.js test/paletteFeedback.test.mjs src/ui/palette/PaletteView.js
+git commit -m "Palette: show what a command did before closing" -m "Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>"
+```
+
+---
+
+### Task 11: Export settings in `settingsService`
+
+**Files:**
+- Modify: `src/features/settings/settingsService.js`
+- Test: `test/exportSettings.test.mjs`
+
+Settings live in one object per user in the `epsilon-settings` electron-store. `getSettings()` merges stored values over `getDefaultSettings()`, and `saveSettings(partial)` merges a partial in and tells every window with `settings-updated`. `exportLastResult`, which `exportService.autoExport` writes, sits in the same object and has no default.
+
+`chooseExportFolder` writes and removes a probe file before it saves the folder. If macOS is going to ask for access to that folder, it asks now, while the user is in Preferences, and not at the end of a call.
+
+- [ ] **Step 1: Write the failing test**
+
+```js
+// test/exportSettings.test.mjs
+// settingsService loads electron, electron-store and several services at
+// require time. All are seeded into the CJS cache first, with an in-memory
+// store in place of electron-store. Vitest runs each file in its own process.
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { createRequire } from 'node:module';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+const require = createRequire(import.meta.url);
+
+const stub = (name, exports) => {
+    const id = require.resolve(name);
+    require.cache[id] = { id, filename: id, loaded: true, exports };
+};
+
+/** electron-store, reduced to dotted get and set over one object. */
+const data = {};
+class MemoryStore {
+    get(key, fallback) {
+        const value = key.split('.').reduce((node, part) => (node == null ? undefined : node[part]), data);
+        return value === undefined ? fallback : value;
+    }
+    set(key, value) {
+        const parts = key.split('.');
+        const last = parts.pop();
+        const node = parts.reduce((n, part) => (n[part] = n[part] || {}), data);
+        node[last] = value;
+    }
+}
+
+const dialog = { showOpenDialog: vi.fn() };
+stub('electron', { ipcMain: { handle() {}, on() {} }, BrowserWindow: { getAllWindows: () => [] }, dialog });
+stub('electron-store', MemoryStore);
+stub('../src/features/common/services/authService', { getCurrentUserId: () => 'u1' });
+stub('../src/features/settings/repositories', {});
+stub('../src/window/windowManager', { windowPool: new Map(), getStoredApiKey() {}, getStoredProvider() {} });
+stub('../src/features/common/services/modelStateService', {});
+stub('../src/features/common/services/localAIManager', {});
+
+const settingsService = require('../src/features/settings/settingsService');
+
+let dir;
+beforeEach(() => {
+    for (const key of Object.keys(data)) delete data[key];
+    dialog.showOpenDialog.mockReset();
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'epsilon-export-settings-'));
+});
+afterEach(() => {
+    vi.restoreAllMocks();
+    fs.rmSync(dir, { recursive: true, force: true });
+});
+
+describe('export settings', () => {
+    it('start off, with no folder, and with the transcript included', async () => {
+        expect(await settingsService.getExportSettings()).toEqual({
+            exportAutoEnabled: false, exportFolder: '', exportIncludeTranscript: true, exportLastResult: null,
+        });
+    });
+
+    it('save one key at a time and leave the others alone', async () => {
+        await settingsService.setExportSettings({ exportFolder: '/vault' });
+        const after = await settingsService.setExportSettings({ exportAutoEnabled: 1 });
+        expect(after).toMatchObject({ exportAutoEnabled: true, exportFolder: '/vault', exportIncludeTranscript: true });
+        expect((await settingsService.setExportSettings({ exportIncludeTranscript: false })).exportIncludeTranscript).toBe(false);
+    });
+
+    it('ignore keys that are not export settings', async () => {
+        await settingsService.setExportSettings({ contentProtection: false, exportLastResult: { ok: true } });
+        const all = await settingsService.getSettings();
+        expect(all.contentProtection).toBe(true);
+        expect((await settingsService.getExportSettings()).exportLastResult).toBeNull();
+    });
+
+    it('hand back the last result the export service recorded', async () => {
+        const last = { ok: true, path: '/vault/a.md', error: '', at: 5 };
+        await settingsService.saveSettings({ exportLastResult: last });
+        expect((await settingsService.getExportSettings()).exportLastResult).toEqual(last);
+    });
+});
+
+describe('chooseExportFolder', () => {
+    it('saves a folder it can write to', async () => {
+        dialog.showOpenDialog.mockResolvedValue({ canceled: false, filePaths: [dir] });
+        expect(await settingsService.chooseExportFolder(null)).toEqual({ folder: dir });
+        expect((await settingsService.getExportSettings()).exportFolder).toBe(dir);
+        expect(fs.readdirSync(dir)).toEqual([]);
+        expect(dialog.showOpenDialog.mock.calls[0][0].properties).toEqual(['openDirectory', 'createDirectory']);
+    });
+
+    it('returns null and saves nothing when the picker is cancelled', async () => {
+        dialog.showOpenDialog.mockResolvedValue({ canceled: true, filePaths: [] });
+        expect(await settingsService.chooseExportFolder(null)).toBeNull();
+        expect((await settingsService.getExportSettings()).exportFolder).toBe('');
+    });
+
+    it('reports a folder it cannot write to and keeps the old one', async () => {
+        await settingsService.setExportSettings({ exportFolder: '/old' });
+        dialog.showOpenDialog.mockResolvedValue({ canceled: false, filePaths: [path.join(dir, 'gone')] });
+        expect(await settingsService.chooseExportFolder(null)).toEqual({ error: 'Epsilon cannot write to that folder.' });
+        expect((await settingsService.getExportSettings()).exportFolder).toBe('/old');
+    });
+
+    it('attaches the picker to the window that asked', async () => {
+        const parent = { isDestroyed: () => false };
+        dialog.showOpenDialog.mockResolvedValue({ canceled: true, filePaths: [] });
+        await settingsService.chooseExportFolder(parent);
+        expect(dialog.showOpenDialog.mock.calls[0][0]).toBe(parent);
+    });
+});
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `npx vitest run test/exportSettings.test.mjs`
+Expected: FAIL, `Tests  8 failed (8)`, with `TypeError: settingsService.getExportSettings is not a function`
+
+- [ ] **Step 3: Add the defaults, the three functions and their exports**
+
+In `src/features/settings/settingsService.js`, find:
+
+```js
+        autoHideOnScreenShare: true
+```
+
+Replace with:
+
+```js
+        autoHideOnScreenShare: true,
+        // Markdown export. Off until the user chooses a folder and turns it on.
+        exportAutoEnabled: false,
+        exportFolder: '',
+        exportIncludeTranscript: true
+```
+
+In `src/features/settings/settingsService.js`, find:
+
+```js
+async function getAutoUpdateSetting() {
+```
+
+Replace with:
+
+```js
+/** The export settings the General page shows, plus the last automatic export's outcome. */
+async function getExportSettings() {
+    const settings = await getSettings();
+    return {
+        exportAutoEnabled: settings.exportAutoEnabled === true,
+        exportFolder: typeof settings.exportFolder === 'string' ? settings.exportFolder : '',
+        exportIncludeTranscript: settings.exportIncludeTranscript !== false,
+        exportLastResult: settings.exportLastResult || null,
+    };
+}
+
+/** Saves any of the three export settings and returns all of them as stored. */
+async function setExportSettings(patch = {}) {
+    const next = {};
+    if ('exportAutoEnabled' in patch) next.exportAutoEnabled = Boolean(patch.exportAutoEnabled);
+    if ('exportIncludeTranscript' in patch) next.exportIncludeTranscript = Boolean(patch.exportIncludeTranscript);
+    if ('exportFolder' in patch) next.exportFolder = String(patch.exportFolder || '');
+    const saved = await saveSettings(next);
+    if (!saved.success) throw new Error(saved.error || 'Could not save');
+    return getExportSettings();
+}
+
+/**
+ * Folder picker for the export folder. Writes a probe file before saving, so
+ * a macOS folder-permission prompt appears now and not at the end of a call.
+ * @returns {Promise<null | { folder: string } | { error: string }>}  null when cancelled
+ */
+async function chooseExportFolder(parentWindow) {
+    const { dialog } = require('electron');
+    const { probeFolder } = require('../export/exportFiles');
+    const current = await getExportSettings();
+    const options = {
+        title: 'Choose an export folder',
+        buttonLabel: 'Choose',
+        defaultPath: current.exportFolder || undefined,
+        properties: ['openDirectory', 'createDirectory'],
+    };
+    const result = parentWindow && !parentWindow.isDestroyed()
+        ? await dialog.showOpenDialog(parentWindow, options)
+        : await dialog.showOpenDialog(options);
+    if (result.canceled || !result.filePaths || !result.filePaths[0]) return null;
+    const folder = result.filePaths[0];
+    try {
+        await probeFolder(folder);
+    } catch (error) {
+        console.warn('[SettingsService] Export folder is not writable:', error.message);
+        return { error: 'Epsilon cannot write to that folder.' };
+    }
+    await saveSettings({ exportFolder: folder });
+    return { folder };
+}
+
+async function getAutoUpdateSetting() {
+```
+
+In `src/features/settings/settingsService.js`, find:
+
+```js
+    getAutoHideOnScreenShare,
+```
+
+Replace with:
+
+```js
+    getAutoHideOnScreenShare,
+    getExportSettings,
+    setExportSettings,
+    chooseExportFolder,
+```
+
+- [ ] **Step 4: Run the test to verify it passes**
+
+Run: `npx vitest run test/exportSettings.test.mjs`
+Expected: PASS, `Tests  8 passed (8)`
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/features/settings/settingsService.js test/exportSettings.test.mjs
+git commit -m "Settings: export folder, auto-export and include-transcript, with a folder picker that checks it can write" -m "Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>"
+```
+
+---
+
+### Task 12: IPC, preload and the Export section on the General page
+
+**Files:**
+- Create: `src/features/settings/exportCopy.js`
+- Modify: `src/bridge/featureBridge.js`
+- Modify: `src/preload.js`
+- Modify: `src/ui/preferences/GeneralPage.js`
+- Test: `test/exportCopy.test.mjs`
+
+The General page is built from `pref-card`, `pref-row`, `pref-toggle`, `pref-button` and `pref-note`. Its toggles are driven by the `SETTING` map: each entry has a `get` and a `set` that returns the stored value. The page reloads on `settings-updated`, so the status line refreshes by itself after an automatic export. Use the icons that exist (`download`, `refresh`, `messageCircle`). Do not add any: `src/ui/preferences/icons.js` has the user's uncommitted edit.
+
+- [ ] **Step 1: Write the failing test**
+
+```js
+import { describe, it, expect } from 'vitest';
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
+const { exportStatusCopy } = require('../src/features/settings/exportCopy');
+
+const at1450 = () => '14:50';
+
+describe('exportStatusCopy', () => {
+    it('says nothing before the first export', () => {
+        expect(exportStatusCopy(null)).toBeNull();
+        expect(exportStatusCopy(undefined)).toBeNull();
+    });
+
+    it('names the file and the time of a successful export', () => {
+        const last = { ok: true, path: '/Users/me/Vault/2026-12-20 Pricing changes.md', error: '', at: 1 };
+        expect(exportStatusCopy(last, at1450)).toEqual({ text: 'Last export: 2026-12-20 Pricing changes.md, 14:50', kind: 'info' });
+    });
+
+    it('takes the file name from a Windows path too', () => {
+        expect(exportStatusCopy({ ok: true, path: 'C:\\Notes\\a.md', at: 1 }, at1450).text).toBe('Last export: a.md, 14:50');
+    });
+
+    it('reports a failure as an error with its reason', () => {
+        const last = { ok: false, path: '', error: 'folder not found', at: 1 };
+        expect(exportStatusCopy(last, at1450)).toEqual({ text: 'Last export failed: folder not found, 14:50', kind: 'error' });
+        expect(exportStatusCopy({ ok: false }, at1450).text).toBe('Last export failed: unknown error');
+    });
+
+    it('prints local HH:mm by default', () => {
+        const at = new Date(2026, 11, 20, 9, 5).getTime();
+        expect(exportStatusCopy({ ok: true, path: 'a.md', at }).text).toBe('Last export: a.md, 09:05');
+    });
+});
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `npx vitest run test/exportCopy.test.mjs`
+Expected: FAIL with `Error: Cannot find module '../src/features/settings/exportCopy'`
+
+- [ ] **Step 3: Write the helper**
+
+```js
+/**
+ * What the General page says about the last automatic export. Pure, so the
+ * wording is tested. Plain CommonJS: the renderer bundle and the tests both
+ * load it.
+ *
+ * @param {{ok?: boolean, path?: string, error?: string, at?: number}|null|undefined} last  the stored `exportLastResult`
+ * @param {(ms: number) => string} [formatTime]  defaults to local HH:mm
+ * @returns {{ text: string, kind: 'info'|'error' } | null}  null when nothing has been exported yet
+ */
+function exportStatusCopy(last, formatTime = localTime) {
+    if (!last || typeof last !== 'object') return null;
+    const when = Number.isFinite(last.at) ? `, ${formatTime(last.at)}` : '';
+    if (last.ok) {
+        const name = String(last.path || '').split(/[\\/]/).pop();
+        return { text: `Last export: ${name || 'saved'}${when}`, kind: 'info' };
+    }
+    return { text: `Last export failed: ${last.error || 'unknown error'}${when}`, kind: 'error' };
+}
+
+function localTime(ms) {
+    const d = new Date(ms);
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+module.exports = { exportStatusCopy };
+```
+
+- [ ] **Step 4: Run the test to verify it passes**
+
+Run: `npx vitest run test/exportCopy.test.mjs`
+Expected: PASS, `Tests  5 passed (5)`
+
+- [ ] **Step 5: Register the three channels and expose them to the preferences window**
+
+`BrowserWindow` is already imported at the top of `featureBridge.js`. Passing the window that asked makes the folder picker a sheet on the preferences window.
+
+In `src/bridge/featureBridge.js`, find:
+
+```js
+    ipcMain.handle('settings:set-auto-hide', async (event, enabled) => await settingsService.setAutoHideOnScreenShare(enabled));
+```
+
+Replace with:
+
+```js
+    ipcMain.handle('settings:set-auto-hide', async (event, enabled) => await settingsService.setAutoHideOnScreenShare(enabled));
+    ipcMain.handle('settings:get-export', async () => await settingsService.getExportSettings());
+    ipcMain.handle('settings:set-export', async (event, patch) => await settingsService.setExportSettings(patch));
+    ipcMain.handle('settings:choose-export-folder', async (event) => await settingsService.chooseExportFolder(BrowserWindow.fromWebContents(event.sender)));
+```
+
+In `src/preload.js`, find:
+
+```js
+    setAutoHide: (enabled) => ipcRenderer.invoke('settings:set-auto-hide', enabled),
+```
+
+Replace with:
+
+```js
+    setAutoHide: (enabled) => ipcRenderer.invoke('settings:set-auto-hide', enabled),
+    getExportSettings: () => ipcRenderer.invoke('settings:get-export'),
+    setExportSettings: (patch) => ipcRenderer.invoke('settings:set-export', patch),
+    chooseExportFolder: () => ipcRenderer.invoke('settings:choose-export-folder'),
+```
+
+- [ ] **Step 6: Add the Export section to `GeneralPage.js`**
+
+In `src/ui/preferences/GeneralPage.js`, find:
+
+```js
+import { updateStatusCopy } from '../../features/settings/updateCopy.js';
+```
+
+Replace with:
+
+```js
+import { updateStatusCopy } from '../../features/settings/updateCopy.js';
+import { exportStatusCopy } from '../../features/settings/exportCopy.js';
+```
+
+In `src/ui/preferences/GeneralPage.js`, find:
+
+```js
+    autoHide:          { get: api => api.getAutoHide(),                set: (api, v) => api.setAutoHide(v) },
+```
+
+Replace with:
+
+```js
+    autoHide:          { get: api => api.getAutoHide(),                set: (api, v) => api.setAutoHide(v) },
+    exportAuto:        { get: async api => (await api.getExportSettings()).exportAutoEnabled,
+                         set: async (api, v) => (await api.setExportSettings({ exportAutoEnabled: v })).exportAutoEnabled },
+    exportTranscript:  { get: async api => (await api.getExportSettings()).exportIncludeTranscript,
+                         set: async (api, v) => (await api.setExportSettings({ exportIncludeTranscript: v })).exportIncludeTranscript },
+```
+
+In `src/ui/preferences/GeneralPage.js`, find:
+
+```js
+        checking: { state: true },
+    };
+```
+
+Replace with:
+
+```js
+        checking: { state: true },
+        exportInfo: { state: true }, // { folder, lastResult, error, choosing }
+    };
+```
+
+In `src/ui/preferences/GeneralPage.js`, find:
+
+```js
+        this.checking = false;
+        this._onSettingsUpdated = () => this.load();
+```
+
+Replace with:
+
+```js
+        this.checking = false;
+        this.exportInfo = { folder: '', lastResult: null, error: '', choosing: false };
+        this._onSettingsUpdated = () => this.load();
+```
+
+In `src/ui/preferences/GeneralPage.js`, find:
+
+```js
+        api.getAppInfo().then(info => { this.info = info; }).catch(() => {});
+```
+
+Replace with:
+
+```js
+        api.getAppInfo().then(info => { this.info = info; }).catch(() => {});
+        api.getExportSettings().then(s => {
+            this.exportInfo = { ...this.exportInfo, folder: s.exportFolder, lastResult: s.exportLastResult };
+        }).catch(() => {});
+```
+
+In `src/ui/preferences/GeneralPage.js`, find:
+
+```js
+    renderToggle(id, label) {
+        const s = this.settings[id];
+```
+
+Replace with:
+
+```js
+    async chooseExportFolder() {
+        const api = window.api?.preferences;
+        if (!api || this.exportInfo.choosing) return;
+        this.exportInfo = { ...this.exportInfo, choosing: true, error: '' };
+        try {
+            const result = await api.chooseExportFolder();
+            if (result && result.error) this.exportInfo = { ...this.exportInfo, error: result.error };
+            else if (result && result.folder) this.exportInfo = { ...this.exportInfo, folder: result.folder };
+        } catch (error) {
+            this.exportInfo = { ...this.exportInfo, error: 'Could not open the folder picker.' };
+        } finally {
+            this.exportInfo = { ...this.exportInfo, choosing: false };
+        }
+    }
+
+    renderToggle(id, label, disabled = false) {
+        const s = this.settings[id];
+```
+
+The next Find is part of one line inside `renderToggle`.
+
+In `src/ui/preferences/GeneralPage.js`, find:
+
+```js
+?disabled=${!s.loaded} @change=
+```
+
+Replace with:
+
+```js
+?disabled=${!s.loaded || disabled} @change=
+```
+
+In `src/ui/preferences/GeneralPage.js`, find:
+
+```js
+        const loginSubtitle = isMac ? 'Start Epsilon when you log in to your Mac' : 'Start Epsilon when you sign in';
+```
+
+Replace with:
+
+```js
+        const loginSubtitle = isMac ? 'Start Epsilon when you log in to your Mac' : 'Start Epsilon when you sign in';
+        const exportStatus = exportStatusCopy(this.exportInfo.lastResult);
+```
+
+In `src/ui/preferences/GeneralPage.js`, find:
+
+```js
+            <h2>Epsilon</h2>
+```
+
+Replace with:
+
+```js
+            <h2>Export</h2>
+            <pref-card>
+                <pref-row icon="download" heading="Export folder" subtitle=${this.exportInfo.folder || 'Choose where Markdown copies of your sessions are saved'}>
+                    ${this.exportInfo.error ? html`<pref-note kind="error">${this.exportInfo.error}</pref-note>` : nothing}
+                    <pref-button ?disabled=${this.exportInfo.choosing} @click=${this.chooseExportFolder}>Choose…</pref-button>
+                </pref-row>
+                <pref-row icon="refresh" heading="Save a Markdown copy when a session ends"
+                          subtitle=${exportStatus && exportStatus.kind === 'info' ? exportStatus.text : 'Written to the export folder when you stop listening or quit'}>
+                    ${exportStatus && exportStatus.kind === 'error' ? html`<pref-note kind="error">${exportStatus.text}</pref-note>` : nothing}
+                    ${this.renderToggle('exportAuto', 'Save a Markdown copy when a session ends', !this.exportInfo.folder)}
+                </pref-row>
+                <pref-row icon="messageCircle" heading="Include the transcript" subtitle="Turn off to export only the summary and your Ask questions">
+                    ${this.renderToggle('exportTranscript', 'Include the transcript')}
+                </pref-row>
+            </pref-card>
+
+            <h2>Epsilon</h2>
+```
+
+- [ ] **Step 7: Check syntax and build the renderer**
+
+```bash
+node --check src/bridge/featureBridge.js && node --check src/preload.js && node build.js
+```
+
+Expected: `✅ Renderer builds successful!` and no error before it.
+
+- [ ] **Step 8: Commit**
+
+```bash
+git add src/features/settings/exportCopy.js test/exportCopy.test.mjs src/bridge/featureBridge.js src/preload.js src/ui/preferences/GeneralPage.js
+git commit -m "Preferences: an Export section for the folder, auto-export and the transcript" -m "Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>"
+```
+
+---
+
+### Task 13: Verify the whole change
+
+**Files:**
+- Modify: `docs/superpowers/specs/2026-12-20-markdown-export-design.md` (status line)
+
+- [ ] **Step 1: Run the full suite**
+
+Run: `npx vitest run`
+Expected: every file passes, with 11 more files and 101 more tests than the baseline from Task 0 (`Test Files  41 passed (41)`, `Tests  360 passed (360)` on 2026-12-20).
+
+- [ ] **Step 2: Build the renderer**
+
+Run: `node build.js`
+Expected: `✅ Renderer builds successful!`
+
+- [ ] **Step 3: Launch the dev build for the manual check**
+
+If Epsilon is already running, ask the user to quit it. Do not kill it. Then:
+
+```bash
+NODE_ENV=development npx electron . >> "${TMPDIR:-/tmp}/epsilon-export-check.log" 2>&1 &
+```
+
+Read state from the log, never through a pipe on the app:
+
+```bash
+grep -nE "Header state changed to|Session exported to|Auto-export" "${TMPDIR:-/tmp}/epsilon-export-check.log"
+```
+
+`Header state changed to: main` means the app is ready.
+
+- [ ] **Step 4: Ask the user to run the manual check and report each result**
+
+The keys have to be pressed by a person. Give the user this list. The letters in brackets are the spec's acceptance criteria.
+
+1. Open Preferences (`Cmd+,`), General, Export. Click "Choose…" and pick a new, empty folder. If macOS asks for access to the folder, it should ask now. Turn on "Save a Markdown copy when a session ends".
+2. Start a session (the Listen button, or `Cmd+Shift+\` unless you rebound it) with a stopwatch running and sound on both sides, for example a video playing while you talk. Get at least five turns in, because the live summary runs every fifth turn. Say one last sentence and press Stop within two seconds of finishing it.
+3. Look in the folder. There is exactly one `YYYY-MM-DD <title>.md` and no file starting with a dot [1]. The title is the summary's topic, not `Meeting HH.mm` [7]. The transcript ends with your last sentence [9], the turns are in the order they were spoken, and each offset is within two seconds of the stopwatch [6].
+4. Open the palette (`Cmd+K`), type `copy`, press Enter. The palette shows `Copied: <date and title>` for about a second and closes. Paste into any editor: the first lines hold `epsilon_session` [4].
+5. Open the palette, type `export`, press Enter. Do it again. The folder still holds one file. Now add a line to that file in an editor, save it, and run the command a third time. Your line is still there and a second file ending in ` (2).md` has appeared [5].
+6. Start another session, say something, and quit Epsilon (`Cmd+Q`) without pressing Stop. Start it again as in Step 3. The folder holds a file for that session [2].
+7. In Preferences the Export section shows `Last export: <file name>, HH:mm`. Turn auto-export off, run one more short session and press Stop. No new file appears [3].
+
+Optional, for the user to run in their own terminal (it reads the app's database, which an agent in auto mode is not allowed to open). The newest rows should show two numbers each, the first not larger than the second [6]:
+
+```bash
+sqlite3 -readonly "$HOME/Library/Application Support/Epsilon/epsilon.db" "SELECT speaker, started_at_ms, ended_at_ms FROM transcripts ORDER BY rowid DESC LIMIT 3"
+```
+
+If any item fails, stop here and report which one, with the matching lines from the log. Do not mark the spec as implemented.
+
+- [ ] **Step 5: Mark the spec as implemented**
+
+In `docs/superpowers/specs/2026-12-20-markdown-export-design.md`, find:
+
+```
+Date: 2026-12-20. Status: approved in conversation, not yet implemented.
+```
+
+Replace with:
+
+```
+Date: 2026-12-20. Status: implemented (plan: docs/superpowers/plans/2026-12-20-markdown-export.md).
+```
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add docs/superpowers/specs/2026-12-20-markdown-export-design.md
+git commit -m "Spec: Markdown export as built" -m "Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>"
+```
+
+---
+
+## Where each acceptance criterion is checked
+
+| # | Criterion (short) | Automated | Manual (Task 13, Step 4) |
+|---|---|---|---|
+| 1 | Stop writes exactly one file, no `.tmp` left | `exportFiles.test.mjs`, `exportService.test.mjs`, `listenServiceFinish.test.mjs` | item 3 |
+| 2 | Quitting mid-session writes the file | `listenServiceFinish.test.mjs` (the close path the quit handler calls) | item 6 |
+| 3 | Auto-export off writes nothing | `exportService.test.mjs`, `exportSettings.test.mjs` (off by default) | item 7 |
+| 4 | Copy puts the document on the clipboard and the palette says so | `exportService.test.mjs`, `shortcutsRunAction.test.mjs`, `paletteFeedback.test.mjs` | item 4 |
+| 5 | Export twice leaves one file; an edited file is kept | `exportFiles.test.mjs` | item 5 |
+| 6 | New rows have `started_at_ms <= ended_at_ms` | `turnClock.test.mjs`, `sttTurnTiming.test.mjs`, `exportRepositories.test.mjs`, Task 3 Step 8 | item 3 |
+| 7 | A session with a summary gets a real title | `listenServiceFinish.test.mjs` | item 3 |
+| 8 | `npm test` passes, shortcut tests unchanged | Task 8 Step 5, Task 13 Step 1 | |
+| 9 | A sentence finished just before Stop is saved and exported | `sttTurnTiming.test.mjs`, `listenServiceFinish.test.mjs` | item 3 |

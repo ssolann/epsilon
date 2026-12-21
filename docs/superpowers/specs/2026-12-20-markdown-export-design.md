@@ -1,0 +1,409 @@
+# Markdown export, with trustworthy timestamps and titles
+
+Date: 2026-12-20. Status: approved in conversation, not yet implemented.
+
+Context: `docs/ANARLOG_BORROW_PLAN.md`, phases 0 and 1. Epsilon stores every
+session in SQLite. The only way out today is the copy button in the listen
+window, which copies whichever view is showing (`src/ui/listen/ListenView.js:220`).
+This spec adds a Markdown export of the whole session and fixes the two data
+problems that would make that export wrong: transcript timestamps and session
+titles.
+
+Implementation plan: `docs/superpowers/plans/2026-12-20-markdown-export.md`.
+
+## Goal
+
+1. A session can leave the app as one Markdown file: copied to the clipboard,
+   written into a folder on demand, or written there automatically when a
+   listen session ends. The folder is one the user chose, for example an
+   Obsidian vault.
+2. Transcript rows carry the time the turn started and ended, in milliseconds,
+   so offsets in the export are within about a second of the speech.
+3. A listen session gets a real title when it closes.
+4. No new window, no new dependency, no change to what is sent to any model.
+
+## What the code does today (verified 2026-12-20)
+
+| Fact | Where |
+|---|---|
+| `transcripts.start_at` is the insert time in whole seconds; `end_at` is never written. A turn is inserted 2 s after its last STT chunk (`COMPLETION_DEBOUNCE_MS`). | `src/features/listen/stt/repositories/sqlite.repository.js:7`, `sttService.js:6` |
+| Transcripts are read `ORDER BY start_at ASC`, so turns saved in the same second have no defined order. | same file, `getAllTranscriptsBySessionId` |
+| `closeSessions()` clears both debounce timers and both buffers without flushing. A turn spoken in the 2 s before Stop, or an interim result that never became final, is never saved. | `sttService.js:675`, `:701` |
+| Sessions are created with the title `Session @ <local time>`. `updateTitle` exists and has no caller. | `src/features/common/repositories/session/sqlite.repository.js:15` |
+| One session holds both Ask messages and transcript turns: Ask reuses the active session and a listen request promotes it. | same file, `getOrCreateActive` |
+| The stored summary is a rolling analysis of the last 30 turns. `tldr` is up to 5 overview points, newest first. `bullet_json` is up to 3 topic bullets. The topic name lives only inside `text` as `**Key Topic: X**`. | `summaryService.js:71`, `:198` |
+| `action_json` is not action items. It holds suggested follow-up questions prefixed `❓`, plus two fixed prompts. | `summaryService.js:271`, `:277` |
+| `ai_messages.model` is always `'unknown'`: neither call passes a model. | `askService.js:393`, `:646` |
+| `closeSession()` runs on Stop, on capture failure, and inside the `before-quit` handler. | `listenService.js:69`, `:151`, `src/index.js:265` |
+| The palette closes itself, then runs the action, so an action has no place to report a result. | `src/ui/palette/PaletteView.js:111` |
+| Every row in `ACTIONS` must have a `Cmd+`/`Ctrl+` default, and defaults must be unique. | `test/shortcutActions.test.mjs:7`, `:21` |
+| Overlay windows sit at the `screen-saver` always-on-top level on macOS. | `src/window/windowManager.js:330` |
+
+## Decisions
+
+| # | Decision | Why |
+|---|---|---|
+| D1 | Export renders what is stored. The summary section is labelled as a rolling summary and there is no action-items section. | The data does not support more (see table above). A final "meeting notes" pass is its own spec; the renderer reads rows, so it improves for free when that lands. |
+| D2 | The renderer is a pure function with no Electron or filesystem import. | Same pattern as `promptBuilder.js`: testable under plain vitest. |
+| D3 | Export commands are palette-only: a new `PALETTE_COMMANDS` list beside `ACTIONS`, with no accelerator. | Epsilon's shortcuts are global and take the key from every other app. Keeping them out of `ACTIONS` leaves its invariants and tests untouched. |
+| D4 | Both commands report their result inside the palette before it closes. | The overlay has no toast, and a system notification would show on a shared screen. The user is already looking at the palette. |
+| D5 | No save dialog. "Export session to folder" writes into the chosen export folder. | A dialog would open beneath windows at the `screen-saver` level and takes focus from the meeting. One folder also keeps manual and automatic exports in the same place. |
+| D6 | Auto-export is off by default and is awaited inside `closeSession()`, with a 3 s cap. | It writes a transcript to a folder that may sync. Awaiting it means a quit cannot beat the write, which is the race anarlog's benchmark found in its own app. |
+| D7 | No index of exported files. The target path is found by name, and a file is recognised as ours by the session id in its front matter. | Stateless, survives a deleted settings file, and never scans the vault. |
+| D8 | Export never overwrites a file the user edited, and never creates the export folder. | An edited note is the user's. A missing folder means an unmounted disk or a moved vault, not a request to write somewhere new. |
+| D9 | New columns `started_at_ms` and `ended_at_ms` on `transcripts`; `start_at` keeps its unit. | `schema.js` adds nullable columns automatically. Nothing that reads `start_at` in seconds breaks. |
+| D10 | Palette commands act on the live listen session, or else the most recently started listen session. Ask-only sessions are not exported in this version. | Predictable without a session picker. The palette message names the session it used. |
+| D11 | Turn order in the export is by turn start, not by insert time. | A long turn from one speaker can be inserted after a short reply that began later. |
+
+## Architecture
+
+```
+palette ── shortcut:runAction ──▶ shortcutsService.runAction(id)
+                                        │ copySessionMarkdown | exportSession
+                                        ▼
+listenService.closeSession() ──▶ exportService ──▶ repositories (session, stt, ask, summary)
+   (Stop, capture failure, quit)        │
+                                        ├─▶ sessionMarkdown.js   pure: rows -> string, file name
+                                        ├─▶ exportFiles.js       fs only: pick path, atomic write
+                                        └─▶ clipboard            Electron
+```
+
+## Part A: timestamps and titles
+
+### `src/features/listen/stt/turnClock.js` (new, pure)
+
+Tracks when the current turn of each speaker began and when it last produced
+text.
+
+```js
+class TurnClock {
+    note(speaker, nowMs)   // first call of a turn sets start; every call sets last
+    take(speaker, nowMs)   // -> { startedAtMs, endedAtMs }, then clears that speaker
+}
+```
+
+`take` on a speaker with no `note` returns `nowMs` for both. Speakers are the
+strings `sttService` already uses, `'Me'` and `'Them'`.
+
+### `sttService.js`
+
+- New method `publishSttUpdate(payload)`: calls `this.turnClock.note(payload.speaker, Date.now())`, then `this.sendToRenderer('stt-update', payload)`. The existing `this.sendToRenderer('stt-update', …)` calls inside the provider message handlers become `this.publishSttUpdate(…)`. This is the single point every partial and final result passes through.
+- `flushMyCompletion` and `flushTheirCompletion` call `this.turnClock.take(…)` once they know there is text to save, and pass it on: `this.onTranscriptionComplete('Me', finalText, timing)`. The final `stt-update` these two methods send afterwards stays on `sendToRenderer`, so it does not open a new turn.
+- `closeSessions()` calls both flush methods after it has cleared the debounce timers and before it closes the provider sessions, then starts a fresh clock. The last thing said before Stop is saved instead of dropped.
+
+The start is the first STT result of the turn, so it trails the speech by the
+provider's latency. The export labels nothing as exact.
+
+### `listenService.js`
+
+- `handleTranscriptionComplete(speaker, text, timing)` and `saveConversationTurn(speaker, text, timing)` pass `timing` through to `sttRepository.addTranscript`.
+- The `onTranscriptionComplete` callback keeps a promise, `turnSaves`, that settles once every completed turn so far has been saved.
+- `closeSession()` awaits `turnSaves` right after `sttService.closeSessions()`, which is what gets the flushed turn into the database while the session id is still set. It keeps the session id in a local, ends the session, resets its state, and then calls `await this.finishSession(id)`.
+- New `finishSession(id)`. Never throws. In order:
+  1. Title: if `isPlaceholderTitle(session.title)` (empty, or matching `/^Session @ /`), read the summary row and set the title to `topicFromSummaryText(summary.text)` when that is non-empty.
+  2. `await exportService.autoExport(id)` raced against a 3 s timer.
+
+### `stt/repositories/sqlite.repository.js`
+
+- `addTranscript({ sessionId, speaker, text, startedAtMs, endedAtMs })` writes `started_at_ms`, `ended_at_ms`, `start_at = floor(startedAtMs / 1000)` and `end_at = floor(endedAtMs / 1000)`. Missing timing falls back to now. `created_at` stays the insert time.
+- `getAllTranscriptsBySessionId` orders by `COALESCE(started_at_ms, start_at * 1000) ASC, rowid ASC`.
+
+### `schema.js`
+
+`transcripts` gains `{ name: 'started_at_ms', type: 'INTEGER' }` and `{ name: 'ended_at_ms', type: 'INTEGER' }`. Rows written before this change keep `NULL` and fall back to `start_at`.
+
+### Session repository
+
+New `getLatestListen()`: the newest row with `session_type = 'listen'` for the current user, by `started_at`. Exposed through the adapter in `index.js`.
+
+## Part B: export
+
+### `src/features/export/sessionMarkdown.js` (new, pure)
+
+```js
+renderSessionMarkdown(parts, options) -> string
+//  parts:   { session, transcripts, aiMessages, summary }   rows as the repositories return them
+//  options: { now: Date, utcOffsetMinutes: number, includeTranscript: boolean }
+
+displayTitle(session, summary, options) -> string
+exportFileName(session, summary, options) -> string     // 'YYYY-MM-DD Title.md'
+sanitizeFileName(text) -> string
+topicFromSummaryText(text) -> string                    // 'X' from '**Key Topic: X**', else ''
+isPlaceholderTitle(title) -> boolean                    // empty, or 'Session @ …'
+readExportHeader(text) -> { sessionId, exportedAtMs } | null
+formatOffset(ms) -> string                              // 'mm:ss', or 'h:mm:ss' from one hour
+```
+
+`utcOffsetMinutes` is minutes east of UTC (`-300` for UTC-5) and applies to
+every local time in the document and the file name. The caller passes
+`-new Date(session.started_at * 1000).getTimezoneOffset()`; tests pass a fixed
+value.
+
+**Document.** Sections appear in this order and an empty section is left out
+with its heading.
+
+```markdown
+---
+epsilon_session: "3f6c1e0a-…"
+title: "Pricing changes"
+date: "2026-12-20T14:02:11-05:00"
+duration_minutes: 47
+exported_at: "2026-12-20T14:50:03-05:00"
+---
+
+# Pricing changes
+
+## Live summary
+
+_Rolling summary, weighted to the end of the call._
+
+- Overview point
+- Overview point
+
+### Pricing changes
+
+- Topic bullet
+
+## Suggested follow-ups
+
+- What is the rollout date for the new tiers?
+
+## Ask
+
+**[12:03] What did they say about pricing?**
+
+> The answer, quoted line by line.
+
+## Transcript
+
+- **Me** [00:12]: Thanks for joining.
+- **Them** [00:15]: Happy to be here.
+```
+
+Rules:
+
+- Front matter values are written with `JSON.stringify`, which is valid YAML for strings and numbers, so a title containing `:` or `"` cannot break the block.
+- `date` is the session start in local time with its offset. `duration_minutes` is `max(1, round((lastActivity - start) / 60000))`, where `lastActivity` is the latest turn end (or turn start, for rows without `ended_at_ms`) or Ask message. It does not use `sessions.ended_at`, which is set at the next launch for a session that died with the app.
+- Live summary: one bullet per line of `summaries.tldr`, in stored order. Then the topic as a `###` heading with `bullet_json` under it; the heading is `### Current topic` when the summary text names no topic. The italic line is always present when the section is.
+- Suggested follow-ups: entries of `action_json` that start with `❓`, with the prefix removed. The two fixed prompts are dropped.
+- Ask: rows in `sent_at` order. Each `user` row is paired with the next `assistant` row. The answer is quoted with `> ` on every line so headings inside an answer cannot change the outline. A question with no answer gets `> (no answer recorded)`.
+- Transcript: one list item per turn, ordered by `started_at_ms ?? start_at * 1000`, ties kept in input order. Newlines inside a turn become spaces. Left out when `includeTranscript` is false.
+- Offsets are measured from `session.started_at * 1000` and clamped at zero.
+- The output ends with exactly one newline.
+
+**Title.** `displayTitle` returns the stored title unless it is empty or matches
+`/^Session @ /`; then the summary topic; then `Meeting HH.mm` from the local
+start time.
+
+**File name.** `YYYY-MM-DD <title>.md`, date from the local session start.
+`sanitizeFileName` normalises to NFC, turns `/ \ : * ? " < > | # ^ [ ]` and
+control characters into spaces (the last four keep Obsidian wikilinks working),
+collapses whitespace, strips leading dots and trailing dots or spaces, cuts at
+80 characters on a word boundary, and returns `Meeting` if nothing is left.
+
+### `src/features/export/exportFiles.js` (new, `fs/promises` and `path` only)
+
+```js
+pickTargetPath(dir, fileName, sessionId) -> Promise<string>
+writeExport(dir, fileName, markdown, sessionId) -> Promise<{ path }>
+probeFolder(dir) -> Promise<void>   // writes and removes a temp file; rejects if it cannot
+```
+
+All three are async, so a slow or hung volume cannot block the main process
+and the 3 s cap in `finishSession` can take effect.
+
+`pickTargetPath` tries `name.md`, then `name (2).md` up to `name (99).md`, and
+returns the first candidate that either does not exist, or is ours and
+untouched. "Ours" means the first 2 KB parse to the same `epsilon_session`.
+"Untouched" means the file's mtime is no later than its own `exported_at` plus
+2 s. After 99 candidates it throws `too_many_collisions`.
+
+`writeExport` throws `folder_missing` when `dir` does not exist (it never
+creates it), writes to `.<file>.tmp` in the same folder, renames into place,
+and removes the temp file on failure. The temp name starts with a dot so a
+watching notes app ignores it. The target is therefore either whole or absent.
+
+### `src/features/export/exportService.js` (new)
+
+| Function | Behaviour | Returns |
+|---|---|---|
+| `resolveSessionId(liveSessionId)` | `liveSessionId` when set, else `sessionRepository.getLatestListen()?.id` | id or `null` |
+| `loadParts(id)` | session, transcripts, Ask messages and summary through the existing repositories | parts or `null` |
+| `copyCurrentSession(liveSessionId)` | renders with the transcript setting applied and calls `clipboard.writeText` | `{ success, message }` |
+| `exportCurrentSession(liveSessionId)` | renders and calls `writeExport` into the export folder | `{ success, message, path }`, or `{ success: false, message }` |
+| `autoExport(id)` | no-op unless the setting is on and a folder is set; then the same write as above; records the outcome | `{ success, path }`, or `{ success: false, error }` where `error` is `'off'`, `'empty'` or the failure text |
+
+All three skip a session with no turns and no Ask messages. None of them
+throws: the two palette functions turn a failure into a `message`.
+
+`exportService` does not import `listenService`, because `listenService`
+imports it for `finishSession`. The caller passes the live session id.
+
+Messages returned to the palette:
+
+- `Copied: 2026-12-20 Pricing changes`
+- `Saved: 2026-12-20 Pricing changes.md`
+- `No session to export yet`
+- `Nothing to export: this session is empty`
+- `Choose an export folder in Preferences first`
+- `Export failed: folder not found`
+- `Export failed: too many files with this name`
+- `Copy failed: <reason>`
+
+`autoExport` stores its outcome as `exportLastResult`, `{ ok, path, error, at }`,
+in the same per-user settings object. A failure is recorded only once a write
+was attempted, so a session that was skipped as empty leaves the last result
+alone. It never throws.
+
+### Palette
+
+`src/features/shortcuts/actions.js`:
+
+```js
+/** Commands that exist only in the palette: no accelerator, not in the shortcut editor. */
+const PALETTE_COMMANDS = [
+    { id: 'copySessionMarkdown', label: 'Copy session as Markdown', feedback: true },
+    { id: 'exportSession',       label: 'Export session to folder', feedback: true },
+];
+```
+
+- `paletteItems()` appends them after the `ACTIONS` rows as `{ id, label, accelerator: '', feedback }`. `defaultKeybinds` and `shortcutRows` do not see them.
+- `shortcutsService.getActionHandler` gains two cases. Each requires `exportService` and `listenService` inside the handler, as the `toggleAutoHide` case does with `settingsService`, and passes `listenService.currentSessionId`.
+- `runAction` forwards what the handler returned: `{ success, message, error }`. Handlers that return nothing still produce `{ success: true }`.
+- `PaletteView._run(item)`: when `item.feedback` is true, it awaits `runAction`, replaces the list with the returned `message` or `error` for 1200 ms, then closes. Any key closes it sooner, and a second Enter while the command runs is ignored. Other items behave as today.
+- The line shown comes from `feedbackText(result)` in new `src/features/shortcuts/paletteFeedback.js`, a pure helper the renderer bundle and the tests both load.
+
+### Settings and preferences
+
+Three keys in the per-user settings object (`settingsService.getDefaultSettings`):
+
+| Key | Default |
+|---|---|
+| `exportAutoEnabled` | `false` |
+| `exportFolder` | `''` |
+| `exportIncludeTranscript` | `true` |
+
+`exportLastResult` lives beside them and has no default.
+
+IPC, registered in `src/bridge/featureBridge.js` and exposed under
+`window.api.preferences` in `src/preload.js`:
+
+| Channel | Does |
+|---|---|
+| `settings:get-export` | returns the three keys plus `exportLastResult` |
+| `settings:set-export` | saves a partial of the three keys, ignores any other key, and returns all of them as stored |
+| `settings:choose-export-folder` | `dialog.showOpenDialog` on the preferences window with `openDirectory` and `createDirectory`, then `probeFolder`. Saves the folder and returns `{ folder }`; returns `null` when cancelled and `{ error }`, saving nothing, when the probe fails. |
+
+The probe is there so that any macOS folder-permission prompt appears while
+the user is in preferences, not at the end of a call.
+
+`src/ui/preferences/GeneralPage.js` gets an "Export" section under
+"Preferences":
+
+- Row: the folder path, with a "Choose…" button.
+- Toggle: "Save a Markdown copy when a session ends". Disabled until a folder is chosen.
+- Toggle: "Include the transcript".
+- One status line from `exportLastResult`: "Last export: <file name>, 14:50" or "Last export failed: folder not found, 14:50". The wording comes from `exportStatusCopy(last)` in new `src/features/settings/exportCopy.js`, a pure helper like `updateCopy.js`. The page already reloads on `settings-updated`, so the line refreshes after an automatic export.
+
+## Error handling
+
+| Case | Result |
+|---|---|
+| No listen session exists | Palette shows "No session to export yet". Nothing is written. |
+| Session has no turns and no Ask messages | Palette shows "Nothing to export: this session is empty". Auto-export skips it without recording a failure. |
+| No export folder chosen | "Export session to folder" shows "Choose an export folder in Preferences first". Copy still works. |
+| Export folder deleted or disk unmounted | `folder_missing`: shown in the palette for the manual command, recorded in `exportLastResult` for auto-export. The session still closes. |
+| Target file exists and belongs to another note | Next free ` (n)` name. |
+| Target file is ours but was edited | Left alone; next free ` (n)` name. |
+| Write fails midway | Temp file removed, target untouched, failure reported. |
+| Auto-export takes longer than 3 s | `finishSession` stops waiting; the session close and the quit continue. |
+| Stop pressed within 2 s of the last words | The pending turn is flushed and saved before the session ends, so it is in the transcript and in the export. |
+| Summary row missing (short call) | Summary sections are left out; title falls back to `Meeting HH.mm`. |
+| Rows written before this change | Offsets come from `start_at` in whole seconds. |
+
+## Open risks
+
+- **Providers without partial results.** The turn start is stamped at the first result the provider sends. For a provider that sends only finals, the start trails the speech by the length of the first chunk. Measure each configured provider in the manual check below before trusting offsets for playback later.
+- **First write into a protected folder.** macOS may ask for permission the first time the app writes into Documents, Desktop or iCloud Drive. `probeFolder` is meant to move that prompt into preferences; confirm it does on a clean user account.
+- **Summary still in flight at Stop.** `summaryService` keeps its session id after close, so an analysis that returns late updates the summary row after the file is written. The turn flushed at close can itself start one, when it is a fifth turn. Running "Export session to folder" again refreshes the file in place. This spec does not wait for it.
+- **Sync clients that change mtime.** If a sync client rewrites a file's modified time, the next export treats the file as edited and writes ` (2)`. That errs toward keeping the user's file; check it against the real vault in the manual check.
+
+## Changes to existing code
+
+| File | Change |
+|---|---|
+| `src/features/listen/stt/turnClock.js` | new |
+| `src/features/listen/stt/sttService.js` | `turnClock` field, `publishSttUpdate`, provider-handler call sites, timing passed from both flush methods, flush at close |
+| `src/features/listen/listenService.js` | timing passed through; `closeSession` waits for turn saves and calls new `finishSession` |
+| `src/features/listen/stt/repositories/sqlite.repository.js` | `addTranscript` writes four time columns; read order |
+| `src/features/common/config/schema.js` | two columns on `transcripts` |
+| `src/features/common/repositories/session/sqlite.repository.js`, `index.js` | `getLatestListen` |
+| `src/features/export/sessionMarkdown.js` | new |
+| `src/features/export/exportFiles.js` | new |
+| `src/features/export/exportService.js` | new |
+| `src/features/shortcuts/actions.js` | `PALETTE_COMMANDS`, `paletteItems` |
+| `src/features/shortcuts/shortcutsService.js` | two handler cases; `runAction` forwards the handler result |
+| `src/features/shortcuts/paletteFeedback.js` | new |
+| `src/ui/palette/PaletteView.js` | feedback line for `feedback` items |
+| `src/features/settings/settingsService.js` | three defaults; get, set and choose-folder functions |
+| `src/features/settings/exportCopy.js` | new |
+| `src/bridge/featureBridge.js`, `src/preload.js` | three channels |
+| `src/ui/preferences/GeneralPage.js` | Export section |
+
+`actions.js`, `shortcutsService.js` and `test/shortcutActions.test.mjs` have
+uncommitted edits in the working tree (`resumeChat`). This change is additive
+to all three and must be staged apart from them.
+
+## Testing
+
+All under `test/`, vitest, same `createRequire` style as the existing files.
+
+| File | Cases |
+|---|---|
+| `turnClock.test.mjs` | first `note` sets start and later ones only move the end; `take` clears one speaker and leaves the other; `take` with no `note` returns now for both |
+| `sttTurnTiming.test.mjs` (stubbed `electron`, fake timers) | every update still reaches the listen window; a turn runs from its first update to its last, not to the debounce; the update a flush sends does not start the next turn; closing saves a turn still waiting on the debounce and an interim result that never became final; closing with nothing buffered saves nothing |
+| `exportRepositories.test.mjs` (recording fake database) | the two columns are in the schema; `addTranscript` stores milliseconds and whole seconds, falls back to the insert time, and never stores an end before the start; turns are read by turn start; `getLatestListen` asks for the newest listen session of the current user. The same SQL is run once against a real in-memory SQLite, by hand, with Electron as Node. |
+| `sessionMarkdown.test.mjs` | full fixture (3 turns, 1 Ask pair, summary row) matches an exact expected string; each empty section is omitted with its heading; `includeTranscript: false` drops the transcript; turns order by `started_at_ms` and fall back to `start_at`; offsets switch to `h:mm:ss` at one hour and clamp at zero; a title with `:` and `"` round-trips through `readExportHeader`; the two fixed prompts never appear under follow-ups; an unanswered question renders the placeholder; an answer containing `## x` stays inside the quote |
+| `sessionMarkdown.test.mjs` (names) | placeholder title falls back to topic, then to `Meeting HH.mm`; every forbidden character becomes a space; 80-character cut lands on a word boundary; empty input returns `Meeting` |
+| `exportFiles.test.mjs` (temp dir) | new file is written and no `.tmp` file remains; a foreign file with the same name yields ` (2)`; our own untouched file is overwritten in place; our own edited file is kept and ` (2)` is written; a missing folder throws `folder_missing` and creates nothing; a write that fails midway leaves neither a temp file nor a target |
+| `shortcutActions.test.mjs` | palette commands appear in `paletteItems` with an empty accelerator; they are absent from `defaultKeybinds` and `shortcutRows`; ids are unique across both lists |
+| `shortcutsRunAction.test.mjs` | each command calls the export service with the live session id (or `null`) and `runAction` returns its result; a handler that returns nothing still yields `{ success: true }`; an unknown id and a throwing handler yield `{ success: false, error }` |
+| `paletteFeedback.test.mjs`, `exportCopy.test.mjs` | the palette line and the "Last export" line for success, failure and missing data |
+| `exportService.test.mjs` (stubbed `electron` and repositories) | no listen session returns the "no session" message; an empty session returns the "empty" message; no folder returns the "choose a folder" message; `autoExport` is a no-op when the setting is off; a write failure is recorded in `exportLastResult` and does not throw |
+| `exportSettings.test.mjs` (in-memory store, stubbed dialog) | defaults; one key saved at a time; other keys ignored; a writable folder is saved, a cancelled picker saves nothing, an unwritable folder is reported and the old one kept |
+| `listenServiceFinish.test.mjs` | a turn is saved with the times the STT service reports; closing ends the session, titles it, then exports it; it waits for every turn still being saved; an existing title is kept; `closeSession` still resolves when titling and the export fail, and when the export hangs past 3 s |
+
+Manual check, once, in the dev build: run a listen session with a speaker on
+each side, press Stop, and confirm the file in the export folder opens in a
+Markdown viewer with turns in spoken order and offsets that match a stopwatch
+to within two seconds.
+
+## Acceptance criteria
+
+1. With auto-export on and a folder set, pressing Stop on a session with at least one turn produces exactly one `YYYY-MM-DD <title>.md` in that folder, and no `.tmp` file remains.
+2. Quitting the app during a session produces the same file.
+3. With auto-export off (the default), closing a session writes nothing outside `userData`.
+4. "Copy session as Markdown" puts a document on the clipboard whose `epsilon_session` equals the session id, and the palette shows the `Copied: …` line before it closes.
+5. Running "Export session to folder" twice for one session leaves one file. Editing that file and running it again leaves the edit intact and adds a ` (2)` file.
+6. A transcript row written after this change has non-null `started_at_ms` and `ended_at_ms` with `started_at_ms <= ended_at_ms`.
+7. A listen session that produced a summary has a title that does not start with `Session @` after it closes.
+8. `npm test` passes, including every existing case in `shortcutActions`, `shortcutParity` and `shortcutEditor` unchanged.
+9. A sentence finished less than two seconds before Stop is in the stored transcript and in the export.
+
+## Effort (rough, one developer)
+
+| Part | Estimate |
+|---|---|
+| Turn clock, STT and repository changes, title on close | 1 day |
+| Renderer and file-name logic with tests | 1 day |
+| File writer, export service, close hook | 0.5 day |
+| Palette commands and feedback line | 0.5 day |
+| Settings, IPC and preferences section | 0.5 day |
+
+## Out of scope
+
+- A final "meeting notes" pass at session end (real summary, decisions, action items, a better title). Next spec.
+- Marks and the memo field, recording, a recent-sessions picker: later phases of the borrow plan.
+- Exporting Ask-only sessions, a save dialog, PDF, templates.
+- Re-exporting sessions recorded before this change in bulk.
+- Storing the Ask model on `ai_messages`.
