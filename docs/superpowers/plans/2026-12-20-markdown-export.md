@@ -10,7 +10,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-20-markdown-export-design.md`. Read it first.
 
-**Rehearsed:** On 2026-12-20 every task below was run in order on a copy of the working tree. Each test failed as stated before its change and passed after it; the full suite then passed (42 files, 422 tests) and the renderer built. The "Expected" lines are from that run. If you see something else, the tree has changed since: read before you continue.
+**Rehearsed:** On 2026-12-20 every task below was run in order on a copy of the working tree. Each test failed as stated before its change and passed after it; the full suite then passed (42 files, 425 tests) and the renderer built. The "Expected" lines are from that run. If you see something else, the tree has changed since: read before you continue.
 
 **Conventions for this repo:**
 - Tests are `test/*.test.mjs`, run with `npx vitest run <file>`. They load CommonJS modules with `createRequire` and replace a module by seeding `require.cache` before requiring the module under test (the pattern is in `test/listenServiceCapture.test.mjs`). Vitest runs each file in its own process, so a seeded cache never leaks. Real `electron` and real `better-sqlite3` cannot load under vitest (`better-sqlite3` here is built for Electron's ABI), so tests stub both.
@@ -3802,7 +3802,9 @@ git commit -m "Shortcuts: run the two export commands and return what they repor
 
 Today the palette closes first and runs the action second, so an action has nowhere to report. For an item with `feedback: true` it now runs the action first, replaces the list with one line for 1.2 seconds, then closes; any key closes it sooner. Other items behave exactly as before. When the keybinds change while the palette is open, a command's row is left as it is: a keybind stored under a command's id is never drawn as its key. The overlay has no toast, and a system notification would show on a shared screen, which is why the line lives in the palette.
 
-There is no DOM test harness in this repository, so `PaletteView.js` itself is covered by the build in Step 6 and the manual check in Task 13. The wording lives in a pure helper, which is tested.
+A command can take seconds: an export waits up to 5 for a slow folder. While it runs, a second Enter does nothing. Escape closes the palette and stops the wait: the answer is dropped when it arrives, and it can never be shown as the result of a later command. So a command that never answers cannot keep the palette busy past a close.
+
+There is no DOM test harness in this repository, so `PaletteView.js` itself is covered by the build in Step 6 and the manual check in Task 13. The wording, and the bookkeeping of which command is still waited for, live in a pure helper, which is tested.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -3810,7 +3812,7 @@ There is no DOM test harness in this repository, so `PaletteView.js` itself is c
 import { describe, it, expect } from 'vitest';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
-const { feedbackText } = require('../src/features/shortcuts/paletteFeedback');
+const { feedbackText, createRunTracker } = require('../src/features/shortcuts/paletteFeedback');
 
 describe('feedbackText', () => {
     it('prefers the message, then the error', () => {
@@ -3826,6 +3828,40 @@ describe('feedbackText', () => {
         expect(feedbackText(undefined)).toBe('Something went wrong');
     });
 });
+
+describe('createRunTracker', () => {
+    it('is busy from the start of a command until its answer, and an answer counts once', () => {
+        const runs = createRunTracker();
+        expect(runs.busy).toBe(false);
+        const ticket = runs.begin();
+        expect(runs.busy).toBe(true);
+        expect(runs.settle(ticket)).toBe(true);
+        expect(runs.busy).toBe(false);
+        expect(runs.settle(ticket)).toBe(false);
+    });
+
+    it('is free again after a close, even if the command never answers', () => {
+        const runs = createRunTracker();
+        runs.begin(); // this one never answers
+        runs.reset(); // the palette closed
+        expect(runs.busy).toBe(false);
+        const next = runs.begin();
+        expect(runs.settle(next)).toBe(true);
+    });
+
+    it('drops an answer that arrives after a close, or after a newer command began', () => {
+        const runs = createRunTracker();
+        const first = runs.begin();
+        runs.reset();
+        expect(runs.settle(first)).toBe(false);
+        const second = runs.begin();
+        expect(runs.settle(first)).toBe(false);
+        expect(runs.busy).toBe(true); // the second is still waited for
+        expect(runs.settle(second)).toBe(true);
+        expect(runs.settle(undefined)).toBe(false);
+        expect(runs.settle(0)).toBe(false);
+    });
+});
 ```
 
 - [ ] **Step 2: Run the test to verify it fails**
@@ -3837,10 +3873,15 @@ Expected: FAIL with `Error: Cannot find module '../src/features/shortcuts/palett
 
 ```js
 /**
- * The line the palette shows after a command that reports back.
+ * What the palette needs for a command that reports back: the line to show,
+ * and which command it is still waiting for.
  *
- * Pure, so the wording is tested. Plain CommonJS: the renderer bundle and the
+ * Pure, so both are tested. Plain CommonJS: the renderer bundle and the
  * tests both load it.
+ */
+
+/**
+ * The line the palette shows after a command that reports back.
  *
  * @param {{success?: boolean, message?: string, error?: string}|null|undefined} result  what `shortcut:runAction` returned
  * @returns {string}
@@ -3851,13 +3892,46 @@ function feedbackText(result) {
     return result && result.success ? 'Done' : 'Something went wrong';
 }
 
-module.exports = { feedbackText };
+/**
+ * Keeps track of the one command the palette is waiting for.
+ *
+ * A command can take seconds, and its answer can arrive after the palette
+ * has closed or been opened again. `begin()` hands out a ticket.
+ * `settle(ticket)` is true only if that command is still the one waited for.
+ * `reset()`, called whenever the palette closes or loads, stops the wait.
+ * So a command that never answers cannot keep the palette busy past a close,
+ * and a late answer is never shown as the result of a newer command.
+ */
+function createRunTracker() {
+    let last = 0; // the newest ticket handed out
+    let awaited = 0; // the ticket still waited for, 0 for none
+    return {
+        /** True while a command is waited for. */
+        get busy() {
+            return awaited !== 0;
+        },
+        begin() {
+            awaited = ++last;
+            return awaited;
+        },
+        settle(ticket) {
+            if (!ticket || ticket !== awaited) return false;
+            awaited = 0;
+            return true;
+        },
+        reset() {
+            awaited = 0;
+        },
+    };
+}
+
+module.exports = { feedbackText, createRunTracker };
 ```
 
 - [ ] **Step 4: Run the test to verify it passes**
 
 Run: `npx vitest run test/paletteFeedback.test.mjs`
-Expected: PASS, `Tests  2 passed (2)`
+Expected: PASS, `Tests  5 passed (5)`
 
 - [ ] **Step 5: Show the result in `PaletteView.js`**
 
@@ -3871,7 +3945,7 @@ Replace with:
 
 ```js
 import { accelGlyphs } from '../../features/shortcuts/accelerator.js';
-import { feedbackText } from '../../features/shortcuts/paletteFeedback.js';
+import { feedbackText, createRunTracker } from '../../features/shortcuts/paletteFeedback.js';
 ```
 
 In `src/ui/palette/PaletteView.js`, find:
@@ -3930,7 +4004,7 @@ Replace with:
 ```js
         this.selectedIndex = 0;
         this.notice = '';
-        this._busy = false;
+        this._runs = createRunTracker();
         this._noticeTimer = null;
         this._onLoad = (_event, items) => {
             this._clearNotice();
@@ -3989,18 +4063,20 @@ Replace with:
     _clearNotice() {
         clearTimeout(this._noticeTimer);
         this._noticeTimer = null;
-        this._busy = false;
+        this._runs.reset();
         this.notice = '';
     }
 
     _close() {
         clearTimeout(this._noticeTimer);
         this._noticeTimer = null;
+        // A command still running is no longer waited for: its answer has nowhere to show.
+        this._runs.reset();
         window.api?.palette?.close();
     }
 
     async _run(item) {
-        if (!item || this._busy || this.notice) return;
+        if (!item || this.notice || this._runs.busy) return;
         if (!item.feedback) {
             this._close();
             try {
@@ -4011,15 +4087,14 @@ Replace with:
             return;
         }
         // A command that reports back: stay open just long enough to show what it did.
-        this._busy = true;
+        const ticket = this._runs.begin();
         let result = null;
         try {
             result = await window.api?.palette?.runAction(item.id);
         } catch (error) {
             console.error('[PaletteView] runAction failed:', error);
         }
-        if (!this._busy) return; // the palette was closed or reopened while the command ran
-        this._busy = false;
+        if (!this._runs.settle(ticket)) return; // the palette was closed or opened again while the command ran
         this.notice = feedbackText(result);
         this._noticeTimer = setTimeout(() => this._close(), NOTICE_MS);
     }
@@ -4625,7 +4700,7 @@ git commit -m "Preferences: an Export section for the folder, auto-export and th
 - [ ] **Step 1: Run the full suite**
 
 Run: `npx vitest run`
-Expected: every file passes, with 12 more files and 163 more tests than the baseline from Task 0 (`Test Files  42 passed (42)`, `Tests  422 passed (422)` on 2026-12-20).
+Expected: every file passes, with 12 more files and 166 more tests than the baseline from Task 0 (`Test Files  42 passed (42)`, `Tests  425 passed (425)` on 2026-12-20).
 
 - [ ] **Step 2: Build the renderer**
 
