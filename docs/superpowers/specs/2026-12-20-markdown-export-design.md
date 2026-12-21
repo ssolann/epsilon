@@ -1,6 +1,6 @@
 # Markdown export, with trustworthy timestamps and titles
 
-Date: 2026-12-20. Status: approved in conversation, not yet implemented.
+Date: 2026-12-20. Status: implemented (plan: docs/superpowers/plans/2026-12-20-markdown-export.md).
 
 Context: `docs/ANARLOG_BORROW_PLAN.md`, phases 0 and 1. Epsilon stores every
 session in SQLite. The only way out today is the copy button in the listen
