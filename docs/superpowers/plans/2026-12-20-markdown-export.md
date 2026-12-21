@@ -10,7 +10,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-20-markdown-export-design.md`. Read it first.
 
-**Rehearsed:** On 2026-12-20 every task below was run in order on a copy of the working tree. Each test failed as stated before its change and passed after it; the full suite then passed (42 files, 429 tests) and the renderer built. The "Expected" lines are from that run. If you see something else, the tree has changed since: read before you continue.
+**Rehearsed:** On 2026-12-20 every task below was run in order on a copy of the working tree. Each test failed as stated before its change and passed after it; the full suite then passed (42 files, 441 tests) and the renderer built. The "Expected" lines are from that run. If you see something else, the tree has changed since: read before you continue.
 
 **Conventions for this repo:**
 - Tests are `test/*.test.mjs`, run with `npx vitest run <file>`. They load CommonJS modules with `createRequire` and replace a module by seeding `require.cache` before requiring the module under test (the pattern is in `test/listenServiceCapture.test.mjs`). Vitest runs each file in its own process, so a seeded cache never leaks. Real `electron` and real `better-sqlite3` cannot load under vitest (`better-sqlite3` here is built for Electron's ABI), so tests stub both.
@@ -69,7 +69,7 @@ Order matters: Task 6 needs the modules from Tasks 3 to 5, Task 7 needs Tasks 2,
 - [ ] **Step 1: Run the suite and write down the totals**
 
 Run: `npx vitest run`
-Expected: every file passes. On 2026-12-20 the totals were `Test Files  30 passed (30)` and `Tests  259 passed (259)`, which includes the user's uncommitted tests. Note your two numbers: Task 13 expects 11 more files and 152 more tests.
+Expected: every file passes. On 2026-12-20 the totals were `Test Files  30 passed (30)` and `Tests  259 passed (259)`, which includes the user's uncommitted tests. Note your two numbers: Task 13 expects 12 more files and 182 more tests.
 
 - [ ] **Step 2: Confirm what is uncommitted under `docs/`**
 
@@ -1768,6 +1768,8 @@ The export folder is usually a notes vault that the user edits and another progr
 - The folder is never created.
 - One piece of work per folder at a time. Two exports at once (the auto-export at close and a manual one, or two sessions with the same title) would otherwise pick the same free name and write through each other. Work that waits more than 2 s for its turn fails with `folder_busy` and touches no file: each call that hangs on a dead volume holds one of the four threads Node has for file access.
 
+The module also holds the two helpers its callers need. `within(ms, work)` bounds a wait: a write to a dead volume never settles and cannot be cancelled, so a caller stops waiting and the work is left to end by itself. `failureText(error)` turns a failure into a few words. A system error's own message is never shown, because it holds the full path of the user's folder and is long.
+
 - [ ] **Step 1: Write the failing test**
 
 ```js
@@ -1777,7 +1779,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 const require = createRequire(import.meta.url);
-const { writeExport, pickTargetPath, probeFolder } = require('../src/features/export/exportFiles');
+const { writeExport, pickTargetPath, probeFolder, within, failureText } = require('../src/features/export/exportFiles');
 
 const EXPORTED_AT = Date.UTC(2026, 11, 20, 19, 50, 3);
 const NAME = '2026-12-20 Pricing changes.md';
@@ -2022,6 +2024,49 @@ describe('trouble on the way', () => {
         expect(fs.readdirSync(inner)).toEqual([]);
     });
 });
+
+describe('within', () => {
+    it('hands on what the work gives, and leaves no timer behind', async () => {
+        vi.useFakeTimers();
+        expect(await within(5000, Promise.resolve('done'))).toBe('done');
+        await expect(within(5000, Promise.reject(systemError('EIO')))).rejects.toMatchObject({ code: 'EIO' });
+        expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('stops waiting when the time is up, and drops a failure that comes later', async () => {
+        vi.useFakeTimers();
+        let failLate;
+        let outcome;
+        within(5000, new Promise((resolve, reject) => { failLate = reject; })).then(() => { outcome = 'done'; }, error => { outcome = error.code; });
+        await vi.advanceTimersByTimeAsync(4999);
+        expect(outcome).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(outcome).toBe('ETIMEDOUT');
+        // Vitest fails the run on an unhandled rejection, so this one must be heard and dropped.
+        failLate(systemError('EIO'));
+        await vi.advanceTimersByTimeAsync(0);
+        expect(outcome).toBe('ETIMEDOUT');
+    });
+});
+
+describe('failureText', () => {
+    it('puts the codes of this module and of the system into words', () => {
+        expect(failureText(systemError('folder_missing'))).toBe('folder not found');
+        expect(failureText(systemError('folder_busy'))).toBe('the folder is still busy');
+        expect(failureText(systemError('too_many_collisions'))).toBe('too many files with this name');
+        expect(failureText(systemError('EACCES'))).toBe('no permission to write to the folder');
+        expect(failureText(systemError('ETIMEDOUT'))).toBe('the folder is not answering');
+    });
+
+    it('never shows what a system error says, which holds the folder path, and keeps anything else to one short line', () => {
+        const error = Object.assign(new Error("EXDEV: cross-device link not permitted, rename '/Users/me/vault/a' -> '/Users/me/vault/b'"), { code: 'EXDEV' });
+        expect(failureText(error)).toBe('the system reported EXDEV');
+        expect(failureText(new Error(`database is locked\n${'x'.repeat(500)}`))).toBe('database is locked');
+        expect(failureText(new Error('y'.repeat(500)))).toHaveLength(120);
+        expect(failureText('a bare string')).toBe('a bare string');
+        expect(failureText(null)).toBe('unknown error');
+    });
+});
 ```
 
 - [ ] **Step 2: Run the test to verify it fails**
@@ -2036,8 +2081,8 @@ Expected: FAIL with `Error: Cannot find module '../src/features/export/exportFil
  * Where an export goes on disk, and writing it there.
  *
  * Node's `fs`, `path` and `crypto` only. Everything is async so a slow or
- * hung volume cannot block the main process; callers race these against a
- * timeout.
+ * hung volume cannot block the main process; a caller bounds its wait with
+ * `within`, and turns a failure into words with `failureText`.
  *
  * Three rules protect the user's notes folder:
  *  - a file is only ever replaced if it is our own export of the same session
@@ -2224,13 +2269,72 @@ async function probeFolder(dir) {
     });
 }
 
-module.exports = { pickTargetPath, writeExport, probeFolder };
+/**
+ * Waits for file work, but not for ever: a volume that has stopped answering
+ * never settles it. The work cannot be cancelled. If it ends later, what it
+ * did stands; if it fails later, nobody is waiting to be told.
+ *
+ * @template T
+ * @param {number} ms
+ * @param {Promise<T>} work
+ * @returns {Promise<T>}  rejects with code `ETIMEDOUT` when `ms` pass first
+ */
+function within(ms, work) {
+    let timer;
+    const late = new Promise((resolve, reject) => {
+        timer = setTimeout(() => reject(exportError('ETIMEDOUT', 'the export folder did not answer in time')), ms);
+    });
+    // race() listens to both, so work that fails after the wait is not an unhandled rejection.
+    return Promise.race([work, late]).finally(() => clearTimeout(timer));
+}
+
+// What went wrong, by the code on the error: this module's own codes, then Node's.
+const FAILURES = new Map([
+    ['folder_missing', 'folder not found'],
+    // Earlier work on the folder has not ended: a slow volume, or one that has stopped answering.
+    ['folder_busy', 'the folder is still busy'],
+    ['too_many_collisions', 'too many files with this name'],
+    ['ENOENT', 'folder not found'],
+    ['ENOTDIR', 'folder not found'],
+    ['EACCES', 'no permission to write to the folder'],
+    ['EPERM', 'no permission to write to the folder'],
+    ['EROFS', 'the folder is read-only'],
+    ['ENOSPC', 'the disk is full'],
+    ['EDQUOT', 'the disk is full'],
+    ['ENAMETOOLONG', 'the file name is too long'],
+    ['EBUSY', 'the folder is still busy'],
+    ['EIO', 'the disk reported an error'],
+    // What a sleeping network share or an unplugged disk answers, and what `within` says when the time is up.
+    ['ETIMEDOUT', 'the folder is not answering'],
+    ['EHOSTDOWN', 'the folder is not answering'],
+    ['EHOSTUNREACH', 'the folder is not answering'],
+    ['ENETDOWN', 'the folder is not answering'],
+    ['ENETUNREACH', 'the folder is not answering'],
+    ['ENOTCONN', 'the folder is not answering'],
+    ['ESTALE', 'the folder is not answering'],
+]);
+
+const MAX_REASON_LENGTH = 120;
+
+/**
+ * A failure as a few words for a one-line status. A system error's own
+ * message is never shown: it holds the full path of the user's folder.
+ */
+function failureText(error) {
+    const code = error && error.code;
+    if (FAILURES.has(code)) return FAILURES.get(code);
+    if (typeof code === 'string' && /^E[A-Z0-9]+$/.test(code)) return `the system reported ${code}`;
+    const message = typeof error === 'string' ? error : error && error.message;
+    return String(message || '').split('\n')[0].trim().slice(0, MAX_REASON_LENGTH) || 'unknown error';
+}
+
+module.exports = { pickTargetPath, writeExport, probeFolder, within, failureText };
 ```
 
 - [ ] **Step 4: Run the test to verify it passes**
 
 Run: `npx vitest run test/exportFiles.test.mjs`
-Expected: PASS, `Tests  26 passed (26)`
+Expected: PASS, `Tests  30 passed (30)`
 
 - [ ] **Step 5: Commit**
 
@@ -2249,9 +2353,9 @@ git commit -m "Export: write a session file atomically and never over a note the
 
 This module must not require `listenService`: `listenService` requires it when a session closes (Task 7), and a cycle would hand one of them a half-built module. Callers pass the live session id instead. The test stubs `electron`, the four repositories and `settingsService`, and writes into a real temporary folder.
 
-Two rules about what the user reads. A failure is shown as a few words, never as a system error's own message, because that message holds the full path of the user's folder and is long. And `autoExport` records how a write ended only once it has something to write: a database that is closing, or an empty session, leaves the last result on the preferences page as it is. If an older export ends late because its volume hung, it does not replace the result of an export that started after it.
+Two rules about what the user reads. A failure is shown as a few words, through `failureText` from Task 5, never as a system error's own message. And `autoExport` records how a write ended only once it has something to write: a database that is closing, or an empty session, leaves the last result on the preferences page as it is. If an older export ends late because its volume hung, it does not replace the result of an export that started after it.
 
-A volume that has stopped answering never settles a write. The automatic export is capped by its caller (Task 7). The manual one is capped here: `exportCurrentSession` waits 5 seconds for the write, then reports that the folder is not answering, so the palette always gets a line to show. The write is not cancelled; if the volume comes back, the file is written.
+A volume that has stopped answering never settles a write. The automatic export is capped by its caller (Task 7). The manual one is capped here: `exportCurrentSession` waits 5 seconds for the write, with `within` from Task 5, then reports that the folder is not answering, so the palette always gets a line to show. The write is not cancelled; if the volume comes back, the file is written.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -2550,7 +2654,7 @@ const askRepository = require('../ask/repositories');
 const summaryRepository = require('../listen/summary/repositories');
 const settingsService = require('../settings/settingsService');
 const { renderSessionMarkdown, exportFileName } = require('./sessionMarkdown');
-const { writeExport } = require('./exportFiles');
+const { writeExport, within, failureText } = require('./exportFiles');
 
 const MESSAGES = {
     noSession: 'No session to export yet',
@@ -2558,63 +2662,8 @@ const MESSAGES = {
     noFolder: 'Choose an export folder in Preferences first',
 };
 
-// What went wrong, by the code on the error: the file writer's own codes, then Node's.
-const FAILURES = new Map([
-    ['folder_missing', 'folder not found'],
-    // Earlier work on the folder has not ended: a slow volume, or one that has stopped answering.
-    ['folder_busy', 'the folder is still busy'],
-    ['too_many_collisions', 'too many files with this name'],
-    ['ENOENT', 'folder not found'],
-    ['ENOTDIR', 'folder not found'],
-    ['EACCES', 'no permission to write to the folder'],
-    ['EPERM', 'no permission to write to the folder'],
-    ['EROFS', 'the folder is read-only'],
-    ['ENOSPC', 'the disk is full'],
-    ['EDQUOT', 'the disk is full'],
-    ['ENAMETOOLONG', 'the file name is too long'],
-    ['EBUSY', 'the folder is still busy'],
-    ['EIO', 'the disk reported an error'],
-    // What a sleeping network share or an unplugged disk answers.
-    ['ETIMEDOUT', 'the folder is not answering'],
-    ['EHOSTDOWN', 'the folder is not answering'],
-    ['EHOSTUNREACH', 'the folder is not answering'],
-    ['ENETDOWN', 'the folder is not answering'],
-    ['ENETUNREACH', 'the folder is not answering'],
-    ['ENOTCONN', 'the folder is not answering'],
-    ['ESTALE', 'the folder is not answering'],
-]);
-
-const MAX_REASON_LENGTH = 120;
-
-// How long "Export session to folder" waits for the folder before it says so.
+// How long "Export session to folder" waits for the folder before it says so: the palette is waiting for a line to show.
 const EXPORT_WAIT_MS = 5000;
-
-/**
- * Waits for a write, but not for ever: a volume that has stopped answering
- * never settles, and the palette is waiting for a line to show. The write
- * cannot be cancelled. If it ends later the file is there after all; if it
- * fails later, nobody is waiting to be told.
- */
-function writeWithin(ms, write) {
-    let timer;
-    const late = new Promise((resolve, reject) => {
-        timer = setTimeout(() => reject(Object.assign(new Error('the export folder did not answer in time'), { code: 'ETIMEDOUT' })), ms);
-    });
-    // race() listens to both, so a write that fails after the wait is not an unhandled rejection.
-    return Promise.race([write, late]).finally(() => clearTimeout(timer));
-}
-
-/**
- * A failure as a few words for a one-line status. A system error's own
- * message is never shown: it holds the full path of the user's folder.
- */
-function failureText(error) {
-    const code = error && error.code;
-    if (FAILURES.has(code)) return FAILURES.get(code);
-    if (typeof code === 'string' && /^E[A-Z0-9]+$/.test(code)) return `the system reported ${code}`;
-    const message = typeof error === 'string' ? error : error && error.message;
-    return String(message || '').split('\n')[0].trim().slice(0, MAX_REASON_LENGTH) || 'unknown error';
-}
 
 /** The live listen session if there is one, else the most recent listen session. */
 async function resolveSessionId(liveSessionId) {
@@ -2679,7 +2728,7 @@ async function exportCurrentSession(liveSessionId) {
         const ready = await prepare(liveSessionId);
         if (ready.message) return { success: false, message: ready.message };
         if (!ready.settings.exportFolder) return { success: false, message: MESSAGES.noFolder };
-        const written = await writeWithin(EXPORT_WAIT_MS, writeExport(ready.settings.exportFolder, ready.fileName, ready.markdown, ready.id));
+        const written = await within(EXPORT_WAIT_MS, writeExport(ready.settings.exportFolder, ready.fileName, ready.markdown, ready.id));
         return { success: true, message: `Saved: ${path.basename(written.path)}`, path: written.path };
     } catch (error) {
         console.error('[Export] export failed:', error);
@@ -4246,7 +4295,9 @@ git commit -m "Palette: show what a command did before closing" -m "Co-Authored-
 
 Settings live in one object per user in the `epsilon-settings` electron-store. `getSettings()` merges stored values over `getDefaultSettings()`, and `saveSettings(partial)` merges a partial in and tells every window with `settings-updated`. `exportLastResult`, which `exportService.autoExport` writes, sits in the same object and has no default.
 
-`chooseExportFolder` writes and removes a probe file before it saves the folder. If macOS is going to ask for access to that folder, it asks now, while the user is in Preferences, and not at the end of a call.
+`setExportSettings` saves the two switches and nothing else. The folder is set only by `chooseExportFolder`, which first checks that it can write there: it writes and removes a probe file before it saves the folder. If macOS is going to ask for access to that folder, it asks now, while the user is in Preferences, and not at the end of a call. The check waits up to 30 seconds, because macOS can hold the write while it asks. When the check fails the page is told why, in the words of `failureText`: a folder that is busy with an export is not a folder that cannot be written to.
+
+`getExportSettings` gives every value its type whatever the settings file holds, `exportLastResult` included, so the page never formats a value of the wrong shape.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -4298,12 +4349,17 @@ beforeEach(() => {
     for (const key of Object.keys(data)) delete data[key];
     dialog.showOpenDialog.mockReset();
     vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'epsilon-export-settings-'));
 });
 afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
     fs.rmSync(dir, { recursive: true, force: true });
 });
+
+/** The store refuses to write, as it does on a full disk. */
+const failTheNextSaves = () => vi.spyOn(MemoryStore.prototype, 'set').mockImplementation(() => { throw new Error('disk full'); });
 
 describe('export settings', () => {
     it('start off, with no folder, and with the transcript included', async () => {
@@ -4312,11 +4368,40 @@ describe('export settings', () => {
         });
     });
 
-    it('save one key at a time and leave the others alone', async () => {
-        await settingsService.setExportSettings({ exportFolder: '/vault' });
+    it('save one switch at a time and leave the rest alone', async () => {
+        await settingsService.saveSettings({ exportFolder: '/vault' });
         const after = await settingsService.setExportSettings({ exportAutoEnabled: 1 });
         expect(after).toMatchObject({ exportAutoEnabled: true, exportFolder: '/vault', exportIncludeTranscript: true });
         expect((await settingsService.setExportSettings({ exportIncludeTranscript: false })).exportIncludeTranscript).toBe(false);
+        expect((await settingsService.getExportSettings()).exportAutoEnabled).toBe(true);
+    });
+
+    it('take the folder only from the picker', async () => {
+        await settingsService.saveSettings({ exportFolder: '/vault' });
+        expect((await settingsService.setExportSettings({ exportFolder: '/anywhere' })).exportFolder).toBe('/vault');
+        expect((await settingsService.setExportSettings({ exportFolder: '' })).exportFolder).toBe('/vault');
+    });
+
+    it('save nothing for a patch that holds no export switch, or is not an object', async () => {
+        const set = vi.spyOn(MemoryStore.prototype, 'set');
+        for (const patch of [{}, null, undefined, 'exportAutoEnabled', 7]) {
+            expect((await settingsService.setExportSettings(patch)).exportAutoEnabled).toBe(false);
+        }
+        expect(set).not.toHaveBeenCalled();
+    });
+
+    it('say so when a switch cannot be saved', async () => {
+        failTheNextSaves();
+        await expect(settingsService.setExportSettings({ exportAutoEnabled: true })).rejects.toThrow('disk full');
+    });
+
+    it('give every stored value its type, whatever the settings file holds', async () => {
+        await settingsService.saveSettings({ exportAutoEnabled: 'true', exportFolder: null, exportIncludeTranscript: 0, exportLastResult: 'oops' });
+        expect(await settingsService.getExportSettings()).toEqual({
+            exportAutoEnabled: false, exportFolder: '', exportIncludeTranscript: true, exportLastResult: null,
+        });
+        await settingsService.saveSettings({ exportLastResult: { ok: 'yes', path: 42, at: 'now', extra: true } });
+        expect((await settingsService.getExportSettings()).exportLastResult).toEqual({ ok: false, path: '', error: '', at: null });
     });
 
     it('ignore keys that are not export settings', async () => {
@@ -4348,18 +4433,59 @@ describe('chooseExportFolder', () => {
         expect((await settingsService.getExportSettings()).exportFolder).toBe('');
     });
 
-    it('reports a folder it cannot write to and keeps the old one', async () => {
-        await settingsService.setExportSettings({ exportFolder: '/old' });
-        dialog.showOpenDialog.mockResolvedValue({ canceled: false, filePaths: [path.join(dir, 'gone')] });
-        expect(await settingsService.chooseExportFolder(null)).toEqual({ error: 'Epsilon cannot write to that folder.' });
+    it('reports a folder it can open but not write to, and keeps the old one', async () => {
+        await settingsService.saveSettings({ exportFolder: '/old' });
+        dialog.showOpenDialog.mockResolvedValue({ canceled: false, filePaths: [dir] });
+        fs.chmodSync(dir, 0o500);
+        try {
+            expect(await settingsService.chooseExportFolder(null)).toEqual({ error: 'Epsilon cannot use that folder: no permission to write to the folder' });
+        } finally {
+            fs.chmodSync(dir, 0o700);
+        }
         expect((await settingsService.getExportSettings()).exportFolder).toBe('/old');
     });
 
-    it('attaches the picker to the window that asked', async () => {
-        const parent = { isDestroyed: () => false };
+    it('says what is wrong with a folder that is not there', async () => {
+        dialog.showOpenDialog.mockResolvedValue({ canceled: false, filePaths: [path.join(dir, 'gone')] });
+        expect(await settingsService.chooseExportFolder(null)).toEqual({ error: 'Epsilon cannot use that folder: folder not found' });
+        expect((await settingsService.getExportSettings()).exportFolder).toBe('');
+    });
+
+    it('stops waiting after 30 seconds for a folder that does not answer', async () => {
+        vi.useFakeTimers();
+        vi.spyOn(require('fs/promises'), 'stat').mockReturnValue(new Promise(() => {}));
+        dialog.showOpenDialog.mockResolvedValue({ canceled: false, filePaths: [dir] });
+        let result;
+        settingsService.chooseExportFolder(null).then(r => { result = r; });
+        await vi.advanceTimersByTimeAsync(29999);
+        expect(result).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(result).toEqual({ error: 'Epsilon cannot use that folder: the folder is not answering' });
+        expect((await settingsService.getExportSettings()).exportFolder).toBe('');
+    });
+
+    it('says so when the folder cannot be saved', async () => {
+        dialog.showOpenDialog.mockResolvedValue({ canceled: false, filePaths: [dir] });
+        failTheNextSaves();
+        expect(await settingsService.chooseExportFolder(null)).toEqual({ error: 'Epsilon could not save that folder.' });
+    });
+
+    it('opens the picker at the folder in use', async () => {
         dialog.showOpenDialog.mockResolvedValue({ canceled: true, filePaths: [] });
+        await settingsService.chooseExportFolder(null);
+        expect(dialog.showOpenDialog.mock.calls[0][0].defaultPath).toBeUndefined();
+        await settingsService.saveSettings({ exportFolder: dir });
+        await settingsService.chooseExportFolder(null);
+        expect(dialog.showOpenDialog.mock.calls[1][0].defaultPath).toBe(dir);
+    });
+
+    it('attaches the picker to the window that asked, unless that window is gone', async () => {
+        dialog.showOpenDialog.mockResolvedValue({ canceled: true, filePaths: [] });
+        const parent = { isDestroyed: () => false };
         await settingsService.chooseExportFolder(parent);
         expect(dialog.showOpenDialog.mock.calls[0][0]).toBe(parent);
+        await settingsService.chooseExportFolder({ isDestroyed: () => true });
+        expect(dialog.showOpenDialog.mock.calls[1][0].title).toBe('Choose an export folder');
     });
 });
 ```
@@ -4367,7 +4493,7 @@ describe('chooseExportFolder', () => {
 - [ ] **Step 2: Run the test to verify it fails**
 
 Run: `npx vitest run test/exportSettings.test.mjs`
-Expected: FAIL, `Tests  8 failed (8)`, with `TypeError: settingsService.getExportSettings is not a function`
+Expected: FAIL, `Tests  16 failed (16)`, with `TypeError: settingsService.getExportSettings is not a function`
 
 - [ ] **Step 3: Add the defaults, the three functions and their exports**
 
@@ -4396,6 +4522,21 @@ async function getAutoUpdateSetting() {
 Replace with:
 
 ```js
+// How long the folder picker waits for its write check. Long, because macOS can
+// hold the write while it asks the user for access to the folder.
+const EXPORT_PROBE_WAIT_MS = 30000;
+
+/** `exportLastResult` in the shape the export service records, or null for anything else. */
+function lastExportResult(value) {
+    if (!value || typeof value !== 'object') return null;
+    return {
+        ok: value.ok === true,
+        path: typeof value.path === 'string' ? value.path : '',
+        error: typeof value.error === 'string' ? value.error : '',
+        at: Number.isFinite(value.at) ? value.at : null,
+    };
+}
+
 /** The export settings the General page shows, plus the last automatic export's outcome. */
 async function getExportSettings() {
     const settings = await getSettings();
@@ -4403,18 +4544,25 @@ async function getExportSettings() {
         exportAutoEnabled: settings.exportAutoEnabled === true,
         exportFolder: typeof settings.exportFolder === 'string' ? settings.exportFolder : '',
         exportIncludeTranscript: settings.exportIncludeTranscript !== false,
-        exportLastResult: settings.exportLastResult || null,
+        exportLastResult: lastExportResult(settings.exportLastResult),
     };
 }
 
-/** Saves any of the three export settings and returns all of them as stored. */
-async function setExportSettings(patch = {}) {
+/**
+ * Saves either of the two export switches and returns all the export settings
+ * as stored. The folder is not set here: only chooseExportFolder sets it,
+ * after checking that it can write there.
+ */
+async function setExportSettings(patch) {
     const next = {};
-    if ('exportAutoEnabled' in patch) next.exportAutoEnabled = Boolean(patch.exportAutoEnabled);
-    if ('exportIncludeTranscript' in patch) next.exportIncludeTranscript = Boolean(patch.exportIncludeTranscript);
-    if ('exportFolder' in patch) next.exportFolder = String(patch.exportFolder || '');
-    const saved = await saveSettings(next);
-    if (!saved.success) throw new Error(saved.error || 'Could not save');
+    if (patch && typeof patch === 'object') {
+        if ('exportAutoEnabled' in patch) next.exportAutoEnabled = Boolean(patch.exportAutoEnabled);
+        if ('exportIncludeTranscript' in patch) next.exportIncludeTranscript = Boolean(patch.exportIncludeTranscript);
+    }
+    if (Object.keys(next).length > 0) {
+        const saved = await saveSettings(next);
+        if (!saved.success) throw new Error(saved.error || 'Could not save');
+    }
     return getExportSettings();
 }
 
@@ -4425,7 +4573,8 @@ async function setExportSettings(patch = {}) {
  */
 async function chooseExportFolder(parentWindow) {
     const { dialog } = require('electron');
-    const { probeFolder } = require('../export/exportFiles');
+    // Required here, not at the top, like the picker: only this function needs them.
+    const { probeFolder, within, failureText } = require('../export/exportFiles');
     const current = await getExportSettings();
     const options = {
         title: 'Choose an export folder',
@@ -4439,12 +4588,13 @@ async function chooseExportFolder(parentWindow) {
     if (result.canceled || !result.filePaths || !result.filePaths[0]) return null;
     const folder = result.filePaths[0];
     try {
-        await probeFolder(folder);
+        await within(EXPORT_PROBE_WAIT_MS, probeFolder(folder));
     } catch (error) {
-        console.warn('[SettingsService] Export folder is not writable:', error.message);
-        return { error: 'Epsilon cannot write to that folder.' };
+        console.warn('[SettingsService] Export folder cannot be used:', error.message);
+        return { error: `Epsilon cannot use that folder: ${failureText(error)}` };
     }
-    await saveSettings({ exportFolder: folder });
+    const saved = await saveSettings({ exportFolder: folder });
+    if (!saved.success) return { error: 'Epsilon could not save that folder.' };
     return { folder };
 }
 
@@ -4454,13 +4604,13 @@ async function getAutoUpdateSetting() {
 In `src/features/settings/settingsService.js`, find:
 
 ```js
-    getAutoHideOnScreenShare,
+    setUseScreenContext,
 ```
 
 Replace with:
 
 ```js
-    getAutoHideOnScreenShare,
+    setUseScreenContext,
     getExportSettings,
     setExportSettings,
     chooseExportFolder,
@@ -4469,7 +4619,7 @@ Replace with:
 - [ ] **Step 4: Run the test to verify it passes**
 
 Run: `npx vitest run test/exportSettings.test.mjs`
-Expected: PASS, `Tests  8 passed (8)`
+Expected: PASS, `Tests  16 passed (16)`
 
 - [ ] **Step 5: Commit**
 
@@ -4788,7 +4938,7 @@ git commit -m "Preferences: an Export section for the folder, auto-export and th
 - [ ] **Step 1: Run the full suite**
 
 Run: `npx vitest run`
-Expected: every file passes, with 12 more files and 170 more tests than the baseline from Task 0 (`Test Files  42 passed (42)`, `Tests  429 passed (429)` on 2026-12-20).
+Expected: every file passes, with 12 more files and 182 more tests than the baseline from Task 0 (`Test Files  42 passed (42)`, `Tests  441 passed (441)` on 2026-12-20).
 
 - [ ] **Step 2: Build the renderer**
 
