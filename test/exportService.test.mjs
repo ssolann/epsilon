@@ -97,6 +97,11 @@ describe('copyCurrentSession', () => {
         expect(text).not.toContain('## Transcript');
         expect(text).toContain('## Ask');
     });
+
+    it('reports a clipboard that refuses', async () => {
+        clipboard.writeText.mockImplementationOnce(() => { throw new Error('clipboard unavailable'); });
+        expect(await exportService.copyCurrentSession('s1')).toEqual({ success: false, message: 'Copy failed: clipboard unavailable' });
+    });
 });
 
 describe('exportCurrentSession', () => {
@@ -127,10 +132,37 @@ describe('exportCurrentSession', () => {
         ['EACCES', 'no permission to write to the folder'],
         ['EROFS', 'the folder is read-only'],
         ['ENOSPC', 'the disk is full'],
+        ['EDQUOT', 'the disk is full'],
+        ['ENAMETOOLONG', 'the file name is too long'],
+        ['EIO', 'the disk reported an error'],
+        ['ETIMEDOUT', 'the folder is not answering'],
         ['folder_busy', 'the folder is still busy'],
     ])('puts a %s failure into words', async (code, words) => {
         vi.spyOn(require('fs/promises'), 'stat').mockRejectedValueOnce(Object.assign(new Error(`${code}: simulated`), { code }));
         expect(await exportService.exportCurrentSession('s1')).toEqual({ success: false, message: `Export failed: ${words}` });
+    });
+
+    it('never shows the folder path that a system error carries', async () => {
+        const error = Object.assign(new Error(`EXDEV: cross-device link not permitted, rename '${dir}/a' -> '${dir}/b'`), { code: 'EXDEV' });
+        vi.spyOn(require('fs/promises'), 'stat').mockRejectedValueOnce(error);
+        const result = await exportService.exportCurrentSession('s1');
+        expect(result).toEqual({ success: false, message: 'Export failed: the system reported EXDEV' });
+        expect(result.message).not.toContain(dir);
+    });
+
+    it('keeps another kind of failure to one short line', async () => {
+        sessionRepository.getById.mockImplementation(() => { throw new Error(`database is locked\n${'x'.repeat(500)}`); });
+        expect(await exportService.exportCurrentSession('s1')).toEqual({ success: false, message: 'Export failed: database is locked' });
+        sessionRepository.getById.mockImplementation(() => { throw 'a bare string'; });
+        expect(await exportService.exportCurrentSession('s1')).toEqual({ success: false, message: 'Export failed: a bare string' });
+        sessionRepository.getById.mockImplementation(() => { throw null; });
+        expect(await exportService.exportCurrentSession('s1')).toEqual({ success: false, message: 'Export failed: unknown error' });
+    });
+
+    it('says so when the session is empty', async () => {
+        sttRepository.getAllTranscriptsBySessionId.mockReturnValue([]);
+        expect(await exportService.exportCurrentSession('s1')).toEqual({ success: false, message: 'Nothing to export: this session is empty' });
+        expect(exported()).toHaveLength(0);
     });
 });
 
@@ -168,8 +200,43 @@ describe('autoExport', () => {
         });
     });
 
-    it('does not throw when the repositories do', async () => {
+    it('does not throw when the repositories do, and records nothing: no write was attempted', async () => {
         sessionRepository.getById.mockImplementation(() => { throw new Error('db closed'); });
         expect(await exportService.autoExport('s1')).toEqual({ success: false, error: 'db closed' });
+        expect(settingsService.saveSettings).not.toHaveBeenCalled();
+    });
+
+    it('reports the file it wrote even when the result cannot be recorded', async () => {
+        settingsService.saveSettings.mockRejectedValueOnce(new Error('store is read-only'));
+        const thrown = await exportService.autoExport('s1');
+        expect(thrown).toEqual({ success: true, path: path.join(dir, exported()[0]) });
+
+        settingsService.saveSettings.mockResolvedValueOnce({ success: false, error: 'store is read-only' });
+        const refused = await exportService.autoExport('s1');
+        expect(refused).toEqual({ success: true, path: thrown.path });
+        expect(exported()).toHaveLength(1);
+    });
+
+    it('does not let an older export that ends late replace a newer result', async () => {
+        const fsp = require('fs/promises');
+        const realStat = fsp.stat;
+        const slow = path.join(dir, 'a share that has stopped answering');
+        let failSlow;
+        vi.spyOn(fsp, 'stat').mockImplementation(target => (target === slow ? new Promise((_, reject) => { failSlow = reject; }) : realStat(target)));
+
+        settings = { ...settings, exportFolder: slow };
+        const older = exportService.autoExport('s1');
+        await vi.waitFor(() => expect(failSlow).toBeTypeOf('function'));
+
+        settings = { ...settings, exportFolder: dir };
+        const newer = await exportService.autoExport('s1');
+        expect(newer.success).toBe(true);
+
+        failSlow(Object.assign(new Error(`EIO: i/o error, stat '${slow}'`), { code: 'EIO' }));
+        expect(await older).toEqual({ success: false, error: 'the disk reported an error' });
+        expect(settingsService.saveSettings).toHaveBeenCalledTimes(1);
+        expect(settingsService.saveSettings).toHaveBeenCalledWith({
+            exportLastResult: { ok: true, path: newer.path, error: '', at: expect.any(Number) },
+        });
     });
 });
