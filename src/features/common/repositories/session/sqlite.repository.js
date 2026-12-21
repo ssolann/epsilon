@@ -5,6 +5,13 @@ function getById(id) {
     return db.prepare('SELECT * FROM sessions WHERE id = ?').get(id);
 }
 
+/** The most recently started listen session for a user, or undefined. */
+function getLatestListen(uid) {
+    const db = sqliteClient.getDb();
+    const query = "SELECT * FROM sessions WHERE uid = ? AND session_type = 'listen' ORDER BY started_at DESC, rowid DESC LIMIT 1";
+    return db.prepare(query).get(uid);
+}
+
 function create(uid, type = 'ask') {
     const db = sqliteClient.getDb();
     const sessionId = require('crypto').randomUUID();
@@ -125,6 +132,7 @@ function endAllActiveSessions(uid) {
 
 module.exports = {
     getById,
+    getLatestListen,
     create,
     getAllByUserId,
     updateTitle,

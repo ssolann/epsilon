@@ -15,6 +15,7 @@ const sessionRepositoryAdapter = {
     setAuthService,
 
     getById: (id) => sqliteRepository.getById(id),
+    getLatestListen: () => sqliteRepository.getLatestListen(uid()),
     create: (type = 'ask') => sqliteRepository.create(uid(), type),
     getAllByUserId: () => sqliteRepository.getAllByUserId(uid()),
     updateTitle: (id, title) => sqliteRepository.updateTitle(id, title),

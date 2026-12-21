@@ -26,6 +26,8 @@ const LATEST_SCHEMA = {
             { name: 'session_id', type: 'TEXT NOT NULL' },
             { name: 'start_at', type: 'INTEGER' },
             { name: 'end_at', type: 'INTEGER' },
+            { name: 'started_at_ms', type: 'INTEGER' },
+            { name: 'ended_at_ms', type: 'INTEGER' },
             { name: 'speaker', type: 'TEXT' },
             { name: 'text', type: 'TEXT' },
             { name: 'lang', type: 'TEXT' },
