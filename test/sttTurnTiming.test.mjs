@@ -211,6 +211,16 @@ describe('SttService provider results', () => {
         expect(completed).toHaveBeenCalledWith('Me', 'Next point', { startedAtMs: 1_030_000, endedAtMs: 1_030_000 });
     });
 
+    it('OpenAI: a delta that carries the audio marker is not saved at close', async () => {
+        const feed = await start('openai');
+        feed.Me(delta('hello'));
+        feed.Me(delta('vq_lbr_audio_0123'));
+        feed.Them(delta('vq_lbr_audio_4567'));
+        await stt.closeSessions();
+        expect(completed).toHaveBeenCalledTimes(1);
+        expect(completed.mock.calls[0].slice(0, 2)).toEqual(['Me', 'hello']);
+    });
+
     it('closing joins finals already buffered and a result still in progress with a space', async () => {
         const feed = await start('deepgram');
         feed.Them(deepgram('I think we should', true));

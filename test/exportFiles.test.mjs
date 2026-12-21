@@ -250,6 +250,59 @@ describe('trouble on the way', () => {
     });
 });
 
+describe('a session whose title changed', () => {
+    const LATER = '2026-12-20 Rollout timeline.md';
+
+    it('moves to its new name: the earlier file goes once the new one is written', async () => {
+        const first = await writeExport(dir, NAME, doc('s1'), 's1');
+        const second = await writeExport(dir, LATER, doc('s1', 'more'), 's1', first.path);
+        expect(second.path).toBe(path.join(dir, LATER));
+        expect(names()).toEqual([LATER]);
+        expect(fs.readFileSync(second.path, 'utf8')).toBe(doc('s1', 'more'));
+    });
+
+    it('leaves the earlier file when the user has changed it', async () => {
+        const first = await writeExport(dir, NAME, doc('s1'), 's1');
+        setModified(first.path, 60_000);
+        await writeExport(dir, LATER, doc('s1'), 's1', first.path);
+        expect(names()).toEqual([NAME, LATER]);
+    });
+
+    it('leaves a file that is another session\'s, is not an export, or is in another folder', async () => {
+        const other = await writeExport(dir, NAME, doc('s2'), 's2');
+        await writeExport(dir, LATER, doc('s1'), 's1', other.path);
+        const note = path.join(dir, 'My note.md');
+        fs.writeFileSync(note, '# My own note\n');
+        await writeExport(dir, '2026-12-20 Third.md', doc('s1'), 's1', note);
+        expect(names()).toEqual([NAME, LATER, '2026-12-20 Third.md', 'My note.md'].sort());
+
+        const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), 'epsilon-export-'));
+        try {
+            const far = await writeExport(elsewhere, NAME, doc('s1'), 's1');
+            await writeExport(dir, '2026-12-20 Fourth.md', doc('s1'), 's1', far.path);
+            expect(fs.existsSync(far.path)).toBe(true);
+        } finally {
+            fs.rmSync(elsewhere, { recursive: true, force: true });
+        }
+    });
+
+    it('keeps the earlier file when the new one cannot be written', async () => {
+        const first = await writeExport(dir, NAME, doc('s1'), 's1');
+        const rename = vi.spyOn(require('fs/promises'), 'rename').mockRejectedValueOnce(new Error('disk full'));
+        await expect(writeExport(dir, LATER, doc('s1'), 's1', first.path)).rejects.toThrow('disk full');
+        rename.mockRestore();
+        expect(names()).toEqual([NAME]);
+    });
+
+    it('replaces in place when the name has not changed', async () => {
+        const first = await writeExport(dir, NAME, doc('s1'), 's1');
+        const again = await writeExport(dir, NAME, doc('s1', 'more'), 's1', first.path);
+        expect(again.path).toBe(first.path);
+        expect(names()).toEqual([NAME]);
+        expect(fs.readFileSync(first.path, 'utf8')).toBe(doc('s1', 'more'));
+    });
+});
+
 describe('within', () => {
     it('hands on what the work gives, and leaves no timer behind', async () => {
         vi.useFakeTimers();

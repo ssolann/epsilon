@@ -81,6 +81,18 @@ function touch(id) {
     return { changes: result.changes };
 }
 
+/**
+ * Records when listening began in a session, in milliseconds, where none is
+ * recorded yet. An Ask can open a session hours before the meeting starts, so
+ * `started_at` cannot stand in for it.
+ */
+function markListenStart(id) {
+    const db = sqliteClient.getDb();
+    const query = 'UPDATE sessions SET listen_started_at_ms = ? WHERE id = ? AND listen_started_at_ms IS NULL';
+    const result = db.prepare(query).run(Date.now(), id);
+    return { changes: result.changes };
+}
+
 function getOrCreateActive(uid, requestedType = 'ask') {
     const db = sqliteClient.getDb();
     
@@ -107,11 +119,14 @@ function getOrCreateActive(uid, requestedType = 'ask') {
 
         // 3. Touch the session and return its ID.
         touch(activeSession.id);
+        if (requestedType === 'listen') markListenStart(activeSession.id);
         return activeSession.id;
     } else {
         // 4. No active session found, create a new one.
         console.log(`[Repo] No active session for user ${uid}. Creating new '${requestedType}' session.`);
-        return create(uid, requestedType);
+        const sessionId = create(uid, requestedType);
+        if (requestedType === 'listen') markListenStart(sessionId);
+        return sessionId;
     }
 }
 

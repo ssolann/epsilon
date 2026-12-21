@@ -32,6 +32,9 @@ const exportService = require('../src/features/export/exportService');
 
 const START = Date.UTC(2026, 11, 20, 19, 2, 11) / 1000;
 const SESSION = { id: 's1', title: 'Pricing changes', session_type: 'listen', started_at: START };
+// A second meeting, started an hour later: the latest one whenever a test makes it so.
+const LATER = { id: 's2', title: 'Hiring plan', session_type: 'listen', started_at: START + 3600 };
+const BY_ID = { s1: SESSION, s2: LATER };
 const TURNS = [{ speaker: 'Me', text: 'Thanks for joining.', start_at: START + 12, started_at_ms: (START + 12) * 1000, ended_at_ms: (START + 14) * 1000 }];
 
 let dir;
@@ -42,7 +45,7 @@ beforeEach(() => {
     settings = { exportAutoEnabled: true, exportFolder: dir, exportIncludeTranscript: true };
     vi.clearAllMocks();
     vi.spyOn(console, 'error').mockImplementation(() => {});
-    sessionRepository.getById.mockImplementation(id => (id === 's1' ? SESSION : undefined));
+    sessionRepository.getById.mockImplementation(id => BY_ID[id]);
     sessionRepository.getLatestListen.mockReturnValue(SESSION);
     sttRepository.getAllTranscriptsBySessionId.mockReturnValue(TURNS);
     askRepository.getAllAiMessagesBySessionId.mockReturnValue([]);
@@ -68,6 +71,50 @@ describe('which session', () => {
     });
 });
 
+describe('which session is written', () => {
+    beforeEach(() => { sessionRepository.getLatestListen.mockReturnValue(LATER); });
+
+    it('copies and exports the live session, not the latest one', async () => {
+        expect((await exportService.copyCurrentSession('s1')).message).toMatch(/Pricing changes$/);
+        expect((await exportService.exportCurrentSession('s1')).message).toMatch(/Pricing changes\.md$/);
+        expect(exported()).toHaveLength(1);
+    });
+
+    it('copies and exports the latest session when none is live', async () => {
+        expect((await exportService.copyCurrentSession(null)).message).toMatch(/Hiring plan$/);
+        expect((await exportService.exportCurrentSession(null)).message).toMatch(/Hiring plan\.md$/);
+    });
+
+    it('auto-exports the session that closed, not the latest one', async () => {
+        const result = await exportService.autoExport('s1');
+        expect(path.basename(result.path)).toMatch(/Pricing changes\.md$/);
+        expect(exported()).toHaveLength(1);
+    });
+});
+
+describe('local time', () => {
+    it('dates the document and names the file in this machine\'s time zone as it stood when the meeting began', async () => {
+        // UTC+5:30 at the start of the meeting, UTC at any other moment: 19:02:11 UTC on the 20th is 00:32:11 on the 21st.
+        vi.spyOn(Date.prototype, 'getTimezoneOffset').mockImplementation(function () {
+            return this.getTime() === START * 1000 ? -330 : 0;
+        });
+        const result = await exportService.copyCurrentSession('s1');
+        expect(result.message).toBe('Copied: 2026-12-21 Pricing changes');
+        expect(clipboard.writeText.mock.calls[0][0]).toContain('date: "2026-12-21T00:32:11+05:30"\n');
+    });
+
+    it('takes the time zone at the start of listening when an Ask opened the session earlier', async () => {
+        const listenStartMs = (START + 5 * 3600) * 1000 + 250;
+        sessionRepository.getById.mockReturnValue({ ...SESSION, listen_started_at_ms: listenStartMs });
+        sttRepository.getAllTranscriptsBySessionId.mockReturnValue([{ speaker: 'Me', text: 'hello', started_at_ms: listenStartMs + 1000, ended_at_ms: listenStartMs + 2000 }]);
+        vi.spyOn(Date.prototype, 'getTimezoneOffset').mockImplementation(function () {
+            return this.getTime() === listenStartMs ? -330 : 0;
+        });
+        await exportService.copyCurrentSession('s1');
+        expect(clipboard.writeText.mock.calls[0][0]).toContain('date: "2026-12-21T05:32:11+05:30"\n');
+    });
+});
+
 describe('copyCurrentSession', () => {
     it('puts the document on the clipboard and names what it copied', async () => {
         const result = await exportService.copyCurrentSession('s1');
@@ -88,6 +135,21 @@ describe('copyCurrentSession', () => {
         sttRepository.getAllTranscriptsBySessionId.mockReturnValue([]);
         expect(await exportService.copyCurrentSession('s1')).toEqual({ success: false, message: 'Nothing to export: this session is empty' });
         expect(clipboard.writeText).not.toHaveBeenCalled();
+    });
+
+    it('says why when the transcript is all there is and it is switched off', async () => {
+        settings.exportIncludeTranscript = false;
+        expect(await exportService.copyCurrentSession('s1')).toEqual({ success: false, message: 'Nothing to export: the transcript is switched off in Preferences' });
+        expect(await exportService.exportCurrentSession('s1')).toEqual({ success: false, message: 'Nothing to export: the transcript is switched off in Preferences' });
+        expect(clipboard.writeText).not.toHaveBeenCalled();
+        expect(exported()).toHaveLength(0);
+    });
+
+    it('calls a session empty when all it holds is an Ask from before listening began', async () => {
+        sessionRepository.getById.mockReturnValue({ ...SESSION, listen_started_at_ms: (START + 600) * 1000 });
+        sttRepository.getAllTranscriptsBySessionId.mockReturnValue([]);
+        askRepository.getAllAiMessagesBySessionId.mockReturnValue([{ role: 'user', content: 'An earlier chat', sent_at: START + 5 }]);
+        expect(await exportService.copyCurrentSession('s1')).toEqual({ success: false, message: 'Nothing to export: this session is empty' });
     });
 
     it('honours the transcript setting', async () => {
@@ -193,7 +255,85 @@ describe('exportCurrentSession', () => {
     });
 });
 
+describe('one file for a session', () => {
+    const titled = title => sessionRepository.getById.mockReturnValue({ ...SESSION, title });
+
+    it('moves the file to the new name when the title changed between two exports', async () => {
+        titled('Session @ 2:02:11 PM');
+        const first = await exportService.exportCurrentSession('s1');
+        expect(path.basename(first.path)).toMatch(/ Meeting \d\d\.\d\d\.md$/);
+        titled('Pricing changes');
+        const second = await exportService.autoExport('s1');
+        expect(exported()).toEqual([path.basename(second.path)]);
+        expect(path.basename(second.path)).toMatch(/ Pricing changes\.md$/);
+        titled('Rollout timeline');
+        const third = await exportService.exportCurrentSession('s1');
+        expect(exported()).toEqual([path.basename(third.path)]);
+    });
+
+    it('keeps the earlier file when the user has changed it since', async () => {
+        titled('Session @ 2:02:11 PM');
+        const first = await exportService.exportCurrentSession('s1');
+        const later = new Date(Date.now() + 60_000);
+        fs.utimesSync(first.path, later, later);
+        titled('Pricing changes');
+        await exportService.exportCurrentSession('s1');
+        expect(exported()).toHaveLength(2);
+    });
+
+    it('does not touch another session\'s file', async () => {
+        const mine = await exportService.exportCurrentSession('s1');
+        const theirs = await exportService.exportCurrentSession('s2');
+        expect(exported().sort()).toEqual([path.basename(mine.path), path.basename(theirs.path)].sort());
+    });
+});
+
 describe('autoExport', () => {
+    it('honours the transcript setting', async () => {
+        settings.exportIncludeTranscript = false;
+        summaryRepository.getSummaryBySessionId.mockReturnValue({ tldr: 'New tiers launch in March' });
+        const result = await exportService.autoExport('s1');
+        const text = fs.readFileSync(result.path, 'utf8');
+        expect(text).toContain('New tiers launch in March');
+        expect(text).not.toContain('## Transcript');
+        expect(text).not.toContain('Thanks for joining.');
+    });
+
+    it('skips a session whose transcript is all there is and is switched off, and records nothing', async () => {
+        settings.exportIncludeTranscript = false;
+        expect(await exportService.autoExport('s1')).toEqual({ success: false, error: 'empty' });
+        expect(exported()).toHaveLength(0);
+        expect(settingsService.saveSettings).not.toHaveBeenCalled();
+    });
+
+    it('records that the folder is not answering after 10 seconds, and the file if it arrives after all', async () => {
+        vi.useFakeTimers();
+        const fsp = require('fs/promises');
+        const realStat = fsp.stat;
+        let answer;
+        const held = new Promise(resolve => { answer = resolve; });
+        // The first look at the folder hangs. Every later one is real.
+        vi.spyOn(fsp, 'stat').mockImplementationOnce(target => held.then(() => realStat(target)));
+
+        let result;
+        exportService.autoExport('s1').then(r => { result = r; });
+        await vi.advanceTimersByTimeAsync(9999);
+        expect(result).toBeUndefined();
+        expect(settingsService.saveSettings).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(result).toEqual({ success: false, error: 'the folder is not answering' });
+        expect(settingsService.saveSettings).toHaveBeenLastCalledWith({
+            exportLastResult: { ok: false, path: '', error: 'the folder is not answering', at: expect.any(Number) },
+        });
+
+        vi.useRealTimers();
+        answer();
+        await vi.waitFor(() => expect(settingsService.saveSettings).toHaveBeenCalledTimes(2));
+        expect(settingsService.saveSettings).toHaveBeenLastCalledWith({
+            exportLastResult: { ok: true, path: path.join(dir, exported()[0]), error: '', at: expect.any(Number) },
+        });
+    });
+
     it('writes the file and records the result', async () => {
         const result = await exportService.autoExport('s1');
         expect(result.success).toBe(true);

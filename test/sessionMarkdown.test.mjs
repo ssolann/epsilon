@@ -3,7 +3,7 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const {
     renderSessionMarkdown, displayTitle, exportFileName, sanitizeFileName,
-    topicFromSummaryText, isPlaceholderTitle, readExportHeader, formatOffset,
+    topicFromSummaryText, isPlaceholderTitle, readExportHeader, formatOffset, hasExportContent,
 } = require('../src/features/export/sessionMarkdown');
 
 // 2026-12-20 14:02:11 at UTC-5.
@@ -210,6 +210,15 @@ describe('titles', () => {
         expect(displayTitle(session(), null, OPTIONS)).toBe('Meeting 14.02');
         expect(displayTitle(session({ title: '' }), summary({ text: '' }), OPTIONS)).toBe('Meeting 14.02');
     });
+
+    it('does not take the example in the prompt for a topic, and cuts a very long one', () => {
+        expect(topicFromSummaryText('**Key Topic: [Topic Name]**')).toBe('');
+        expect(topicFromSummaryText('**Key Topic: [WIP] Pricing**')).toBe('[WIP] Pricing');
+        expect(displayTitle(session(), { text: '**Key Topic: [Topic Name]**' }, OPTIONS)).toBe('Meeting 14.02');
+        const long = topicFromSummaryText(`**Key Topic: ${'word '.repeat(60).trim()}**`);
+        expect(long).toHaveLength(79);
+        expect(long.endsWith(' word')).toBe(true);
+    });
 });
 
 describe('file names', () => {
@@ -282,6 +291,19 @@ describe('text that could break the document', () => {
         expect(markdown).toContain('**[00:05] what does \\*\\*kwargs do in C:\\\\**\n');
     });
 
+    it('leaves a code span in a question as it was typed', () => {
+        const ask = content => render({ aiMessages: [{ role: 'user', content, sent_at: START + 5 }] });
+        expect(ask('what do `a*b` and `C:\\` mean in **kwargs')).toContain('**[00:05] what do `a*b` and `C:\\` mean in \\*\\*kwargs**\n');
+        expect(ask('is ``a`*`b`` the same as a * b')).toContain('**[00:05] is ``a`*`b`` the same as a \\* b**\n');
+        // A backtick with no partner is not a code span.
+        expect(ask('5 ` 3 * 2')).toContain('**[00:05] 5 ` 3 \\* 2**\n');
+    });
+
+    it('keeps the underscores of a name like __init__ in a question, and leaves snake_case alone', () => {
+        const markdown = render({ aiMessages: [{ role: 'user', content: 'is __init__ like snake_case or _x', sent_at: START + 5 }] });
+        expect(markdown).toContain('**[00:05] is \\_\\_init\\_\\_ like snake_case or \\_x**\n');
+    });
+
     it('prints time zones that are not whole hours', () => {
         expect(renderSessionMarkdown({ session: session() }, { ...OPTIONS, utcOffsetMinutes: 330 })).toContain('date: "2026-12-21T00:32:11+05:30"');
         expect(renderSessionMarkdown({ session: session() }, { ...OPTIONS, utcOffsetMinutes: -570 })).toContain('date: "2026-12-20T09:32:11-09:30"');
@@ -290,6 +312,61 @@ describe('text that could break the document', () => {
     it('measures a very long session without running out of stack', () => {
         const transcripts = Array.from({ length: 200_000 }, (_, i) => turn('Me', 'x', i));
         expect(() => renderSessionMarkdown({ session: session(), transcripts }, { ...OPTIONS, includeTranscript: false })).not.toThrow();
+    });
+});
+
+describe('a meeting that began after its session was opened', () => {
+    it('dates, names and times a meeting from when listening began, not from an Ask that opened the session', () => {
+        // The Ask opened the session at 14:02:11. Listening began five hours later.
+        const listenStartMs = START_MS + 5 * 3600 * 1000 + 250;
+        const parts = {
+            session: session({ listen_started_at_ms: listenStartMs }),
+            transcripts: [{ speaker: 'Me', text: 'hello', start_at: START + 5 * 3600 + 12, started_at_ms: listenStartMs + 12_000, ended_at_ms: listenStartMs + 14_000 }],
+        };
+        const markdown = renderSessionMarkdown(parts, OPTIONS);
+        expect(markdown).toContain('date: "2026-12-20T19:02:11-05:00"\n');
+        expect(markdown).toContain('duration_minutes: 1\n');
+        expect(markdown).toContain('# Meeting 19.02\n');
+        expect(markdown).toContain('- **Me** [00:12]: hello\n');
+        expect(exportFileName(parts.session, null, OPTIONS)).toBe('2026-12-20 Meeting 19.02.md');
+    });
+
+    it('leaves out a question asked before listening began, with its answer', () => {
+        const listenSecond = START + 5 * 3600;
+        const parts = {
+            session: session({ listen_started_at_ms: listenSecond * 1000 + 250 }),
+            aiMessages: [
+                { role: 'user', content: 'an earlier chat', sent_at: START + 5 },
+                { role: 'assistant', content: 'its answer', sent_at: START + 9 },
+                { role: 'user', content: 'asked just before', sent_at: listenSecond - 1 },
+                { role: 'assistant', content: 'answered as listening began', sent_at: listenSecond },
+                { role: 'user', content: 'asked in the first second', sent_at: listenSecond + 1 },
+                { role: 'assistant', content: 'kept', sent_at: listenSecond + 4 },
+            ],
+        };
+        const markdown = renderSessionMarkdown(parts, OPTIONS);
+        for (const gone of ['an earlier chat', 'its answer', 'asked just before', 'answered as listening began']) {
+            expect(markdown).not.toContain(gone);
+        }
+        expect(markdown).toContain('## Ask\n\n**[00:00] asked in the first second**\n\n> kept\n');
+        // The second in which listening began counts as the meeting.
+        const sameSecond = { ...parts, aiMessages: [{ role: 'user', content: 'same second', sent_at: listenSecond }] };
+        expect(renderSessionMarkdown(sameSecond, OPTIONS)).toContain('**[00:00] same second**');
+    });
+
+    it('knows when a document would hold nothing but its title', () => {
+        const spoken = [turn('Me', 'hello', 1)];
+        expect(hasExportContent(fullParts())).toBe(true);
+        expect(hasExportContent({ session: session() })).toBe(false);
+        expect(hasExportContent({ session: session(), transcripts: [turn('Me', '   ', 1)] })).toBe(false);
+        // The transcript is all there is, and it is switched off.
+        expect(hasExportContent({ session: session(), transcripts: spoken })).toBe(true);
+        expect(hasExportContent({ session: session(), transcripts: spoken }, { includeTranscript: false })).toBe(false);
+        expect(hasExportContent({ session: session(), transcripts: spoken, summary: summary() }, { includeTranscript: false })).toBe(true);
+        // All there is came before listening began.
+        const early = { session: session({ listen_started_at_ms: START_MS + 60_000 }), aiMessages: [{ role: 'user', content: 'q', sent_at: START + 5 }] };
+        expect(hasExportContent(early)).toBe(false);
+        expect(renderSessionMarkdown(early, OPTIONS)).toMatch(/\n---\n\n# Meeting 14\.03\n$/);
     });
 });
 

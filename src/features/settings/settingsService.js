@@ -499,7 +499,11 @@ async function chooseExportFolder(parentWindow) {
         return { error: `Epsilon cannot use that folder: ${failureText(error)}` };
     }
     // How the last export ended belongs to the old folder: a failure there says nothing about this one.
-    const saved = await saveSettings({ exportFolder: folder, exportLastResult: null });
+    const next = { exportFolder: folder, exportLastResult: null };
+    // With no folder nothing was exported, and the page showed the switch off. A stored "on"
+    // must not start exporting to the first folder chosen: the user turns it on.
+    if (!current.exportFolder) next.exportAutoEnabled = false;
+    const saved = await saveSettings(next);
     if (!saved.success) return { error: 'Epsilon could not save that folder.' };
     return { folder };
 }

@@ -155,15 +155,38 @@ async function stampExportTime(file, markdown) {
 const isPlainName = name => Boolean(name) && name === path.basename(name) && name !== '.' && name !== '..';
 
 /**
+ * True when `previous` is this session's export under an earlier name: a file
+ * in `dir` other than `target`, ours and untouched. Anything else, or a file
+ * that cannot be looked at, is left alone.
+ */
+async function isSuperseded(previous, target, dir, sessionId) {
+    try {
+        if (!previous || previous === target || path.resolve(path.dirname(previous)) !== path.resolve(dir)) return false;
+        const entry = await entryAt(previous);
+        return Boolean(entry && entry.isFile()) && await isOursAndUntouched(previous, sessionId);
+    } catch {
+        return false;
+    }
+}
+
+/**
  * Writes `markdown` into `dir`. The target is whole or absent: the text goes
  * to a temp file of its own and is renamed over.
+ *
+ * A session's title can change between two exports (it follows the live
+ * summary until the session closes), and the file name with it. Pass the path
+ * of the session's last export as `previousPath`: once the new file is in
+ * place, the old one is removed if nobody has changed it, so the session
+ * keeps one file. A file the user has edited stays.
+ *
  * @returns {Promise<{ path: string }>}
  */
-async function writeExport(dir, fileName, markdown, sessionId) {
+async function writeExport(dir, fileName, markdown, sessionId, previousPath = null) {
     if (!isPlainName(fileName)) throw exportError('bad_file_name', `Not a file name: ${fileName}`);
     return inTurn(dir, async () => {
         await requireFolder(dir);
         const target = await pickTargetPath(dir, fileName, sessionId);
+        const superseded = await isSuperseded(previousPath, target, dir, sessionId);
         const temp = tempPath(dir, 'export');
         try {
             await fs.writeFile(temp, markdown, 'utf8');
@@ -173,6 +196,7 @@ async function writeExport(dir, fileName, markdown, sessionId) {
             await fs.rm(temp, { force: true }).catch(() => {});
             throw error;
         }
+        if (superseded) await fs.rm(previousPath, { force: true }).catch(() => {});
         return { path: target };
     });
 }

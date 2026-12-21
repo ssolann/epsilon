@@ -43,6 +43,19 @@ describe('shortcutsService.runAction', () => {
         expect(exportService.copyCurrentSession).toHaveBeenCalledWith('live-1');
     });
 
+    it('exports the live session when there is one', async () => {
+        exportService.exportCurrentSession.mockResolvedValue({ success: true, message: 'Saved: 2026-12-20 Pricing changes.md' });
+        expect(await shortcutsService.runAction('exportSession')).toEqual({ success: true, message: 'Saved: 2026-12-20 Pricing changes.md' });
+        expect(exportService.exportCurrentSession).toHaveBeenCalledWith('live-1');
+    });
+
+    it('copies with no live session by passing null', async () => {
+        listenService.currentSessionId = null;
+        exportService.copyCurrentSession.mockResolvedValue({ success: false, message: 'No session to export yet' });
+        await shortcutsService.runAction('copySessionMarkdown');
+        expect(exportService.copyCurrentSession).toHaveBeenCalledWith(null);
+    });
+
     it('exports with no live session by passing null, so the latest one is used', async () => {
         listenService.currentSessionId = null;
         exportService.exportCurrentSession.mockResolvedValue({ success: false, message: 'Choose an export folder in Preferences first' });

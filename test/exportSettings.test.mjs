@@ -179,6 +179,16 @@ describe('chooseExportFolder', () => {
         expect((await settingsService.getExportSettings()).exportLastResult).toBeNull();
     });
 
+    it('leaves auto-export off when the first folder is chosen, whatever was stored', async () => {
+        await settingsService.saveSettings({ exportAutoEnabled: true });
+        dialog.showOpenDialog.mockResolvedValue({ canceled: false, filePaths: [dir] });
+        await settingsService.chooseExportFolder(null);
+        expect(await settingsService.getExportSettings()).toMatchObject({ exportFolder: dir, exportAutoEnabled: false });
+        await settingsService.setExportSettings({ exportAutoEnabled: true });
+        await settingsService.chooseExportFolder(null);
+        expect((await settingsService.getExportSettings()).exportAutoEnabled).toBe(true);
+    });
+
     it('opens the picker at the folder in use', async () => {
         dialog.showOpenDialog.mockResolvedValue({ canceled: true, filePaths: [] });
         await settingsService.chooseExportFolder(null);

@@ -12,7 +12,13 @@ const stub = (name, exports) => {
 };
 
 const calls = [];
-const record = (sql, method) => (...params) => { calls.push({ sql, method, params }); return method === 'all' ? [] : { changes: 1 }; };
+// What the fake answers a `get` with. A test that needs a row, or none, sets it.
+const found = { row: { changes: 1 } };
+const record = (sql, method) => (...params) => {
+    calls.push({ sql, method, params });
+    if (method === 'all') return [];
+    return method === 'get' ? found.row : { changes: 1 };
+};
 const db = { prepare: sql => ({ run: record(sql, 'run'), all: record(sql, 'all'), get: record(sql, 'get') }) };
 
 stub('../src/features/common/services/sqliteClient', { getDb: () => db });
@@ -30,7 +36,7 @@ function insertedRow() {
     return Object.fromEntries(columns.map((column, i) => [column, params[i]]));
 }
 
-beforeEach(() => { calls.length = 0; });
+beforeEach(() => { calls.length = 0; found.row = { changes: 1 }; });
 afterEach(() => { vi.useRealTimers(); });
 
 describe('transcripts schema', () => {
@@ -83,6 +89,50 @@ describe('sessionRepository.getLatestListen', () => {
         expect(params).toEqual(['default_user']);
         expect(sql).toMatch(/session_type = 'listen'/);
         expect(sql).toMatch(/ORDER BY started_at DESC, rowid DESC\s+LIMIT 1/);
+    });
+});
+
+describe('sessions schema', () => {
+    it('has a column for when listening began', () => {
+        expect(LATEST_SCHEMA.sessions.columns).toContainEqual({ name: 'listen_started_at_ms', type: 'INTEGER' });
+    });
+});
+
+describe('sessionRepository.getOrCreateActive', () => {
+    const listenStarts = () => calls.filter(call => /SET listen_started_at_ms = \?/.test(call.sql));
+
+    beforeEach(() => {
+        vi.useFakeTimers();
+        vi.setSystemTime(1_797_793_400_500);
+        vi.spyOn(console, 'log').mockImplementation(() => {});
+    });
+    afterEach(() => { vi.restoreAllMocks(); });
+
+    it('records when listening began in a new listen session', () => {
+        found.row = undefined;
+        const id = sessionRepository.getOrCreateActive('listen');
+        expect(listenStarts().map(call => call.params)).toEqual([[1_797_793_400_500, id]]);
+    });
+
+    it('records it when an Ask session becomes a listen session, hours after the Ask opened it', () => {
+        found.row = { id: 'a1', session_type: 'ask' };
+        expect(sessionRepository.getOrCreateActive('listen')).toBe('a1');
+        expect(listenStarts().map(call => call.params)).toEqual([[1_797_793_400_500, 'a1']]);
+    });
+
+    it('writes it only where none is recorded, so a session keeps its first', () => {
+        found.row = { id: 'l1', session_type: 'listen' };
+        sessionRepository.getOrCreateActive('listen');
+        expect(listenStarts()).toHaveLength(1);
+        expect(listenStarts()[0].sql).toMatch(/WHERE id = \? AND listen_started_at_ms IS NULL/);
+    });
+
+    it('leaves it alone when an Ask opens or joins a session', () => {
+        found.row = undefined;
+        sessionRepository.getOrCreateActive('ask');
+        found.row = { id: 'l1', session_type: 'listen' };
+        sessionRepository.getOrCreateActive('ask');
+        expect(listenStarts()).toEqual([]);
     });
 });
 

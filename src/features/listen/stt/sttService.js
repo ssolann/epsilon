@@ -334,7 +334,8 @@ class SttService {
                 if (type === 'conversation.item.input_audio_transcription.delta') {
                     if (this.myCompletionTimer) clearTimeout(this.myCompletionTimer);
                     this.myCompletionTimer = null;
-                    this.myCurrentUtterance += text;
+                    // A delta that carries this marker is not speech. It is never shown, so it must not be kept for close to save.
+                    if (!text.includes('vq_lbr_audio_')) this.myCurrentUtterance += text;
                     const continuousText = this.myCompletionBuffer + (this.myCompletionBuffer ? ' ' : '') + this.myCurrentUtterance;
                     if (text && !text.includes('vq_lbr_audio_')) {
                         this.publishSttUpdate({
@@ -478,7 +479,8 @@ class SttService {
                 if (type === 'conversation.item.input_audio_transcription.delta') {
                     if (this.theirCompletionTimer) clearTimeout(this.theirCompletionTimer);
                     this.theirCompletionTimer = null;
-                    this.theirCurrentUtterance += text;
+                    // As for "Me": the marker is not speech.
+                    if (!text.includes('vq_lbr_audio_')) this.theirCurrentUtterance += text;
                     const continuousText = this.theirCompletionBuffer + (this.theirCompletionBuffer ? ' ' : '') + this.theirCurrentUtterance;
                     if (text && !text.includes('vq_lbr_audio_')) {
                         this.publishSttUpdate({

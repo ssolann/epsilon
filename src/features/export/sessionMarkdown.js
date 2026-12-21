@@ -36,8 +36,27 @@ const pad2 = n => String(n).padStart(2, '0');
 const oneLine = text => String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
 /** One line that stays inside its `- ` list item: a leading block marker is escaped. */
 const listItem = text => oneLine(text).replace(BLOCK_START, '\\$&').replace(/^(\d{1,9})([.)])(?=\s|$)/, '$1\\$2');
-/** One line that stays inside `**…**`: a star or a backslash of its own would end the bold early. */
-const insideBold = text => oneLine(text).replace(/[\\*]/g, '\\$&');
+// A run of backticks, what it encloses, and the same run again: a code span.
+const CODE_SPAN = /(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)/g;
+// A star, a backslash, or an underscore that is not inside a word: what can open or close emphasis.
+const EMPHASIS = /[\\*]|(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])/g;
+
+/**
+ * One line that stays inside `**…**`. Outside a code span, a star or a
+ * backslash of its own would end the bold early, and `__name__` would lose
+ * its underscores. Inside one nothing can, and an escape would be shown as
+ * typed, so a code span is left as it is.
+ */
+function insideBold(text) {
+    const line = oneLine(text);
+    let out = '';
+    let end = 0;
+    for (const span of line.matchAll(CODE_SPAN)) {
+        out += line.slice(end, span.index).replace(EMPHASIS, '\\$&') + span[0];
+        end = span.index + span[0].length;
+    }
+    return out + line.slice(end).replace(EMPHASIS, '\\$&');
+}
 
 /** True for an empty title or the `Session @ <time>` one a new session is created with. */
 function isPlaceholderTitle(title) {
@@ -71,13 +90,27 @@ function formatOffset(ms) {
     return h > 0 ? `${h}:${pad2(m)}:${pad2(s)}` : `${pad2(m)}:${pad2(s)}`;
 }
 
-/** `X` from the `**Key Topic: X**` line the live analysis writes, else ''. */
+/**
+ * `X` from the `**Key Topic: X**` line the live analysis writes, else ''.
+ * A model that copies the prompt's own example writes `[Topic Name]`, which is
+ * no topic. A long one is cut the way a file-name title is: it becomes the
+ * session's title.
+ */
 function topicFromSummaryText(text) {
     const match = /\*\*Key Topic:\s*(.+?)\*\*/.exec(String(text || ''));
-    return match ? match[1].trim().replace(/:$/, '').trim() : '';
+    const topic = match ? match[1].trim().replace(/:$/, '').trim() : '';
+    return /^\[.*\]$/.test(topic) ? '' : fitTitle(topic);
 }
 
-const sessionStartMs = session => (Number(session && session.started_at) || 0) * 1000;
+/**
+ * When the meeting began, in milliseconds. An Ask can open a session hours
+ * before listening starts, so the session's own start is only the fallback,
+ * for a session from before the listen start was recorded.
+ */
+function sessionStartMs(session) {
+    const listenStartMs = Number(session && session.listen_started_at_ms);
+    return listenStartMs > 0 ? listenStartMs : (Number(session && session.started_at) || 0) * 1000;
+}
 const turnStartMs = t => (t.started_at_ms != null ? Number(t.started_at_ms) : (Number(t.start_at) || 0) * 1000);
 const turnEndMs = t => (t.ended_at_ms != null ? Number(t.ended_at_ms) : turnStartMs(t));
 
@@ -219,8 +252,11 @@ function askSection(aiMessages, startMs) {
             open = null;
         }
     }
-    if (!pairs.length) return null;
-    const blocks = pairs.map(pair => {
+    // A question from before listening began belongs to the chat before the meeting, and so does
+    // its answer. `sent_at` is in whole seconds, so the second in which listening began counts as after.
+    const inMeeting = pairs.filter(pair => pair.atMs >= Math.floor(startMs / 1000) * 1000);
+    if (!inMeeting.length) return null;
+    const blocks = inMeeting.map(pair => {
         const answer = String(pair.answer || '').trim() || '(no answer recorded)';
         const quoted = answer.split(/\r?\n/).map(line => (line ? `> ${line}` : '>')).join('\n');
         return `**[${formatOffset(pair.atMs - startMs)}] ${insideBold(pair.question)}**\n\n${quoted}`;
@@ -236,6 +272,27 @@ function transcriptSection(transcripts, startMs) {
     if (!turns.length) return null;
     const lines = turns.map(({ turn, atMs }) => `- **${oneLine(turn.speaker) || 'Speaker'}** [${formatOffset(atMs - startMs)}]: ${oneLine(turn.text)}`);
     return ['## Transcript', '', ...lines].join('\n');
+}
+
+/** The sections that go under the title, in order. None when there is nothing to say about the meeting. */
+function bodySections(parts, options = {}) {
+    const startMs = sessionStartMs(parts.session);
+    const summary = parts.summary || null;
+    return [
+        summarySection(summary),
+        followUpsSection(summary),
+        askSection(parts.aiMessages || [], startMs),
+        options.includeTranscript === false ? null : transcriptSection(parts.transcripts || [], startMs),
+    ].filter(Boolean);
+}
+
+/**
+ * True when the document would hold more than its header and its title.
+ * @param {SessionParts} parts
+ * @param {RenderOptions} [options]
+ */
+function hasExportContent(parts, options = {}) {
+    return bodySections(parts, options).length > 0;
 }
 
 /**
@@ -260,12 +317,9 @@ function renderSessionMarkdown(parts, options = {}) {
     const blocks = [
         frontMatter(session, title, startMs, lastActivityMs, now, utcOffsetMinutes),
         `# ${title}`,
-        summarySection(summary),
-        followUpsSection(summary),
-        askSection(aiMessages, startMs),
-        options.includeTranscript === false ? null : transcriptSection(transcripts, startMs),
+        ...bodySections(parts, options),
     ];
-    return blocks.filter(Boolean).join('\n\n') + '\n';
+    return blocks.join('\n\n') + '\n';
 }
 
 module.exports = {
@@ -277,4 +331,6 @@ module.exports = {
     isPlaceholderTitle,
     readExportHeader,
     formatOffset,
+    sessionStartMs,
+    hasExportContent,
 };

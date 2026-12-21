@@ -15,6 +15,7 @@ const LATEST_SCHEMA = {
             { name: 'title', type: 'TEXT' },
             { name: 'session_type', type: 'TEXT DEFAULT \'ask\'' },
             { name: 'started_at', type: 'INTEGER' },
+            { name: 'listen_started_at_ms', type: 'INTEGER' },
             { name: 'ended_at', type: 'INTEGER' },
             { name: 'sync_state', type: 'TEXT DEFAULT \'clean\'' },
             { name: 'updated_at', type: 'INTEGER' }
