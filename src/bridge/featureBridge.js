@@ -41,6 +41,9 @@ module.exports = {
     ipcMain.handle('shortcut:endCapture', async () => await shortcutsService.endCapture());
     ipcMain.handle('settings:get-auto-hide', async () => await settingsService.getAutoHideOnScreenShare());
     ipcMain.handle('settings:set-auto-hide', async (event, enabled) => await settingsService.setAutoHideOnScreenShare(enabled));
+    ipcMain.handle('settings:get-export', async () => await settingsService.getExportSettings());
+    ipcMain.handle('settings:set-export', async (event, patch) => await settingsService.setExportSettings(patch));
+    ipcMain.handle('settings:choose-export-folder', async (event) => await settingsService.chooseExportFolder(BrowserWindow.fromWebContents(event.sender)));
     ipcMain.handle('settings:get-login-item', async () => app.getLoginItemSettings().openAtLogin);
     ipcMain.handle('settings:set-login-item', async (event, enabled) => {
         app.setLoginItemSettings({ openAtLogin: Boolean(enabled) });

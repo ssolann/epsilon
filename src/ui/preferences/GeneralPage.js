@@ -1,6 +1,7 @@
 import { html, css, LitElement, nothing } from '../assets/lit-core-2.7.4.min.js';
 import { baseStyles } from './components.js';
 import { updateStatusCopy } from '../../features/settings/updateCopy.js';
+import { exportStatusCopy } from '../../features/settings/exportCopy.js';
 
 /**
  * Each switch on this page is one of these. `value` is the last confirmed
@@ -11,6 +12,10 @@ const SETTING = {
     contentProtection: { get: api => api.getContentProtectionStatus(), set: (api, v) => api.setContentProtection(v) },
     loginItem:         { get: api => api.getLoginItem(),               set: (api, v) => api.setLoginItem(v) },
     autoHide:          { get: api => api.getAutoHide(),                set: (api, v) => api.setAutoHide(v) },
+    exportAuto:        { get: async api => (await api.getExportSettings()).exportAutoEnabled,
+                         set: async (api, v) => (await api.setExportSettings({ exportAutoEnabled: v })).exportAutoEnabled },
+    exportTranscript:  { get: async api => (await api.getExportSettings()).exportIncludeTranscript,
+                         set: async (api, v) => (await api.setExportSettings({ exportIncludeTranscript: v })).exportIncludeTranscript },
     autoUpdate:        { get: api => api.getAutoUpdate(),              set: async (api, v) => {
         const result = await api.setAutoUpdate(v);
         if (result && result.success === false) throw new Error(result.error || 'Could not save');
@@ -26,6 +31,7 @@ export class PreferencesGeneralPage extends LitElement {
         settings: { state: true },   // id -> { value, loaded, pending, error }
         updateStatus: { state: true },
         checking: { state: true },
+        exportInfo: { state: true }, // { folder, lastResult, error, choosing }
     };
 
     static styles = [baseStyles, css`
@@ -53,6 +59,7 @@ export class PreferencesGeneralPage extends LitElement {
         this.settings = Object.fromEntries(Object.keys(SETTING).map(id => [id, { value: false, loaded: false, pending: false, error: '' }]));
         this.updateStatus = null;
         this.checking = false;
+        this.exportInfo = { folder: '', lastResult: null, error: '', choosing: false };
         this._onSettingsUpdated = () => this.load();
         // The overlay's eye toggle changes the same state; follow it live.
         this._onProtectionChanged = (event, enabled) => this._confirm('contentProtection', Boolean(enabled));
@@ -84,6 +91,9 @@ export class PreferencesGeneralPage extends LitElement {
         const api = window.api?.preferences;
         if (!api) return;
         api.getAppInfo().then(info => { this.info = info; }).catch(() => {});
+        api.getExportSettings().then(s => {
+            this.exportInfo = { ...this.exportInfo, folder: s.exportFolder, lastResult: s.exportLastResult };
+        }).catch(() => {});
         await Promise.all(Object.entries(SETTING).map(async ([id, def]) => {
             try {
                 this._confirm(id, await def.get(api));
@@ -122,11 +132,26 @@ export class PreferencesGeneralPage extends LitElement {
         }
     }
 
-    renderToggle(id, label) {
+    async chooseExportFolder() {
+        const api = window.api?.preferences;
+        if (!api || this.exportInfo.choosing) return;
+        this.exportInfo = { ...this.exportInfo, choosing: true, error: '' };
+        try {
+            const result = await api.chooseExportFolder();
+            if (result && result.error) this.exportInfo = { ...this.exportInfo, error: result.error };
+            else if (result && result.folder) this.exportInfo = { ...this.exportInfo, folder: result.folder };
+        } catch (error) {
+            this.exportInfo = { ...this.exportInfo, error: 'Could not open the folder picker.' };
+        } finally {
+            this.exportInfo = { ...this.exportInfo, choosing: false };
+        }
+    }
+
+    renderToggle(id, label, disabled = false) {
         const s = this.settings[id];
         return html`
             <div class="stack">
-                <pref-toggle label=${label} .checked=${s.value} ?pending=${s.pending} ?disabled=${!s.loaded} @change=${e => this.change(id, e)}></pref-toggle>
+                <pref-toggle label=${label} .checked=${s.value} ?pending=${s.pending} ?disabled=${!s.loaded || disabled} @change=${e => this.change(id, e)}></pref-toggle>
                 ${s.error ? html`<pref-note kind="error">${s.error}<button class="retry" @click=${() => this.load()}>Retry</button></pref-note>` : nothing}
             </div>`;
     }
@@ -138,6 +163,7 @@ export class PreferencesGeneralPage extends LitElement {
     render() {
         const version = this.info?.version || '';
         const loginSubtitle = isMac ? 'Start Epsilon when you log in to your Mac' : 'Start Epsilon when you sign in';
+        const exportStatus = exportStatusCopy(this.exportInfo.lastResult);
         return html`
             <h2>Models</h2>
             <pref-card>
@@ -161,6 +187,22 @@ export class PreferencesGeneralPage extends LitElement {
                 </pref-row>
                 <pref-row icon="power" heading="Open at login" subtitle=${loginSubtitle}>
                     ${this.renderToggle('loginItem', 'Open at login')}
+                </pref-row>
+            </pref-card>
+
+            <h2>Export</h2>
+            <pref-card>
+                <pref-row icon="download" heading="Export folder" subtitle=${this.exportInfo.folder || 'Choose where Markdown copies of your sessions are saved'}>
+                    ${this.exportInfo.error ? html`<pref-note kind="error">${this.exportInfo.error}</pref-note>` : nothing}
+                    <pref-button ?disabled=${this.exportInfo.choosing} @click=${this.chooseExportFolder}>Choose…</pref-button>
+                </pref-row>
+                <pref-row icon="refresh" heading="Save a Markdown copy when a session ends"
+                          subtitle=${exportStatus && exportStatus.kind === 'info' ? exportStatus.text : 'Written to the export folder when you stop listening or quit'}>
+                    ${exportStatus && exportStatus.kind === 'error' ? html`<pref-note kind="error">${exportStatus.text}</pref-note>` : nothing}
+                    ${this.renderToggle('exportAuto', 'Save a Markdown copy when a session ends', !this.exportInfo.folder)}
+                </pref-row>
+                <pref-row icon="messageCircle" heading="Include the transcript" subtitle="Turn off to export only the summary and your Ask questions">
+                    ${this.renderToggle('exportTranscript', 'Include the transcript')}
                 </pref-row>
             </pref-card>
 
