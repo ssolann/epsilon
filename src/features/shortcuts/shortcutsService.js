@@ -249,15 +249,43 @@ class ShortcutsService {
         return callback;
     }
 
-    /** Run an action by id (used by the command palette). */
+    /**
+     * Returns the closure for a palette-only command, or null. These are kept
+     * out of getActionHandler on purpose: registerShortcuts gives a global
+     * shortcut to every stored keybind that getActionHandler knows, and a
+     * palette-only command must never get one. Both services are required
+     * here, not at the top: they load after this module.
+     */
+    getCommandHandler(id) {
+        switch (id) {
+            case 'copySessionMarkdown':
+                return () => {
+                    const exportService = require('../export/exportService');
+                    const listenService = require('../listen/listenService');
+                    return exportService.copyCurrentSession(listenService.currentSessionId);
+                };
+            case 'exportSession':
+                return () => {
+                    const exportService = require('../export/exportService');
+                    const listenService = require('../listen/listenService');
+                    return exportService.exportCurrentSession(listenService.currentSessionId);
+                };
+            default:
+                return null;
+        }
+    }
+
+    /** Run an action or a palette-only command by id (used by the command palette). */
     async runAction(id) {
-        const handler = this.getActionHandler(id);
+        const handler = this.getActionHandler(id) || this.getCommandHandler(id);
         if (!handler) {
             console.warn(`[Shortcuts] runAction: unknown action "${id}"`);
             return { success: false, error: `Unknown action: ${id}` };
         }
         try {
-            await handler();
+            // A command that reports back returns { success, message }; the palette shows it.
+            const result = await handler();
+            if (result && typeof result === 'object' && typeof result.success === 'boolean') return result;
             return { success: true };
         } catch (error) {
             console.error(`[Shortcuts] runAction "${id}" failed:`, error);
