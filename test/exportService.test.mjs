@@ -315,7 +315,7 @@ describe('autoExport', () => {
         expect(settingsService.saveSettings).not.toHaveBeenCalled();
     });
 
-    it('records that the folder is not answering after 10 seconds, and the file if it arrives after all', async () => {
+    it('records "did not finish" at once, "not answering" after 10 seconds, and the file if it arrives after all', async () => {
         vi.useFakeTimers();
         const fsp = require('fs/promises');
         const realStat = fsp.stat;
@@ -328,7 +328,11 @@ describe('autoExport', () => {
         exportService.autoExport('s1').then(r => { result = r; });
         await vi.advanceTimersByTimeAsync(9999);
         expect(result).toBeUndefined();
-        expect(settingsService.saveSettings).not.toHaveBeenCalled();
+        // Until the write is known to have ended the record says it has not. A quit at this point leaves that behind.
+        expect(settingsService.saveSettings).toHaveBeenCalledTimes(1);
+        expect(settingsService.saveSettings).toHaveBeenLastCalledWith({
+            exportLastResult: { ok: false, path: '', error: 'the export did not finish', at: expect.any(Number) },
+        });
         await vi.advanceTimersByTimeAsync(1);
         expect(result).toEqual({ success: false, error: 'the folder is not answering' });
         expect(settingsService.saveSettings).toHaveBeenLastCalledWith({
@@ -337,17 +341,71 @@ describe('autoExport', () => {
 
         vi.useRealTimers();
         answer();
-        await vi.waitFor(() => expect(settingsService.saveSettings).toHaveBeenCalledTimes(2));
+        await vi.waitFor(() => expect(settingsService.saveSettings).toHaveBeenCalledTimes(3));
         expect(settingsService.saveSettings).toHaveBeenLastCalledWith({
             exportLastResult: { ok: true, path: path.join(dir, exported()[0]), error: '', at: expect.any(Number) },
         });
+    });
+
+    it('does not let a late success replace the result of an export that started after it', async () => {
+        vi.useFakeTimers();
+        const fsp = require('fs/promises');
+        const realStat = fsp.stat;
+        let answer;
+        const held = new Promise(resolve => { answer = resolve; });
+        vi.spyOn(fsp, 'stat').mockImplementationOnce(target => held.then(() => realStat(target)));
+
+        // The first meeting's export hangs and is given up on. The second meeting's finds the folder still busy.
+        const older = exportService.autoExport('s1');
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect((await older).success).toBe(false);
+        let newer;
+        exportService.autoExport('s2').then(r => { newer = r; });
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(newer).toEqual({ success: false, error: 'the folder is still busy' });
+        const recorded = settingsService.saveSettings.mock.calls.length;
+
+        // The folder answers: the first meeting's file arrives, but what is on record is about the second.
+        vi.useRealTimers();
+        answer();
+        await vi.waitFor(() => expect(exported()).toHaveLength(1));
+        await new Promise(resolve => setTimeout(resolve, 20));
+        expect(settingsService.saveSettings).toHaveBeenCalledTimes(recorded);
+        expect(settingsService.saveSettings).toHaveBeenLastCalledWith({
+            exportLastResult: { ok: false, path: '', error: 'the folder is still busy', at: expect.any(Number) },
+        });
+    });
+
+    it('records nothing more about a folder that is no longer the export folder', async () => {
+        vi.useFakeTimers();
+        const fsp = require('fs/promises');
+        const realStat = fsp.stat;
+        let answer;
+        const held = new Promise(resolve => { answer = resolve; });
+        vi.spyOn(fsp, 'stat').mockImplementationOnce(target => held.then(() => realStat(target)));
+
+        let result;
+        exportService.autoExport('s1').then(r => { result = r; });
+        await vi.advanceTimersByTimeAsync(5000);
+        // The user gives up on the folder and chooses another, which clears the line on the preferences page.
+        settings = { ...settings, exportFolder: path.join(dir, 'another folder') };
+        await vi.advanceTimersByTimeAsync(5000);
+        expect(result).toEqual({ success: false, error: 'the folder is not answering' });
+
+        vi.useRealTimers();
+        answer();
+        await vi.waitFor(() => expect(exported()).toHaveLength(1));
+        await new Promise(resolve => setTimeout(resolve, 20));
+        // Only the note made before the write began, when the folder was still the export folder.
+        expect(settingsService.saveSettings).toHaveBeenCalledTimes(1);
     });
 
     it('writes the file and records the result', async () => {
         const result = await exportService.autoExport('s1');
         expect(result.success).toBe(true);
         expect(exported()).toHaveLength(1);
-        expect(settingsService.saveSettings).toHaveBeenCalledWith({
+        expect(settingsService.saveSettings).toHaveBeenCalledTimes(2);
+        expect(settingsService.saveSettings).toHaveBeenLastCalledWith({
             exportLastResult: { ok: true, path: result.path, error: '', at: expect.any(Number) },
         });
     });
@@ -371,7 +429,7 @@ describe('autoExport', () => {
     it('records a failed write and does not throw', async () => {
         settings.exportFolder = path.join(dir, 'gone');
         expect(await exportService.autoExport('s1')).toEqual({ success: false, error: 'folder not found' });
-        expect(settingsService.saveSettings).toHaveBeenCalledWith({
+        expect(settingsService.saveSettings).toHaveBeenLastCalledWith({
             exportLastResult: { ok: false, path: '', error: 'folder not found', at: expect.any(Number) },
         });
     });
@@ -383,11 +441,11 @@ describe('autoExport', () => {
     });
 
     it('reports the file it wrote even when the result cannot be recorded', async () => {
-        settingsService.saveSettings.mockRejectedValueOnce(new Error('store is read-only'));
+        settingsService.saveSettings.mockRejectedValue(new Error('store is read-only'));
         const thrown = await exportService.autoExport('s1');
         expect(thrown).toEqual({ success: true, path: path.join(dir, exported()[0]) });
 
-        settingsService.saveSettings.mockResolvedValueOnce({ success: false, error: 'store is read-only' });
+        settingsService.saveSettings.mockResolvedValue({ success: false, error: 'store is read-only' });
         const refused = await exportService.autoExport('s1');
         expect(refused).toEqual({ success: true, path: thrown.path });
         expect(exported()).toHaveLength(1);
@@ -410,8 +468,9 @@ describe('autoExport', () => {
 
         failSlow(Object.assign(new Error(`EIO: i/o error, stat '${slow}'`), { code: 'EIO' }));
         expect(await older).toEqual({ success: false, error: 'the disk reported an error' });
-        expect(settingsService.saveSettings).toHaveBeenCalledTimes(1);
-        expect(settingsService.saveSettings).toHaveBeenCalledWith({
+        // Each export says "did not finish" as it begins. After that, only the newer one's outcome is recorded.
+        expect(settingsService.saveSettings).toHaveBeenCalledTimes(3);
+        expect(settingsService.saveSettings).toHaveBeenLastCalledWith({
             exportLastResult: { ok: true, path: newer.path, error: '', at: expect.any(Number) },
         });
     });

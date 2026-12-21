@@ -252,77 +252,170 @@ describe('trouble on the way', () => {
 
 describe('a session whose title changed', () => {
     const LATER = '2026-12-20 Rollout timeline.md';
+    const OTHER = '2026-12-20 Hiring plan.md';
+    const fsp = require('fs/promises');
 
     it('moves to its new name: the earlier file goes once the new one is written', async () => {
-        const first = await writeExport(dir, NAME, doc('s1'), 's1');
-        const second = await writeExport(dir, LATER, doc('s1', 'more'), 's1', first.path);
+        await writeExport(dir, NAME, doc('s1'), 's1');
+        const second = await writeExport(dir, LATER, doc('s1', 'more'), 's1');
         expect(second.path).toBe(path.join(dir, LATER));
         expect(names()).toEqual([LATER]);
         expect(fs.readFileSync(second.path, 'utf8')).toBe(doc('s1', 'more'));
     });
 
+    it('remembers each session\'s file separately', async () => {
+        await writeExport(dir, NAME, doc('s1'), 's1');
+        await writeExport(dir, OTHER, doc('s2'), 's2');
+        await writeExport(dir, LATER, doc('s1', 'more'), 's1');
+        expect(names()).toEqual([OTHER, LATER]);
+    });
+
+    it('leaves one file when two exports of the session are queued at once', async () => {
+        await Promise.all([writeExport(dir, NAME, doc('s1'), 's1'), writeExport(dir, LATER, doc('s1', 'more'), 's1')]);
+        expect(names()).toEqual([LATER]);
+    });
+
     it('leaves the earlier file when the user has changed it', async () => {
         const first = await writeExport(dir, NAME, doc('s1'), 's1');
         setModified(first.path, 60_000);
-        await writeExport(dir, LATER, doc('s1'), 's1', first.path);
+        await writeExport(dir, LATER, doc('s1'), 's1');
         expect(names()).toEqual([NAME, LATER]);
     });
 
-    it('leaves a file that is another session\'s, is not an export, or is in another folder', async () => {
-        const other = await writeExport(dir, NAME, doc('s2'), 's2');
-        await writeExport(dir, LATER, doc('s1'), 's1', other.path);
-        const note = path.join(dir, 'My note.md');
-        fs.writeFileSync(note, '# My own note\n');
-        await writeExport(dir, '2026-12-20 Third.md', doc('s1'), 's1', note);
-        expect(names()).toEqual([NAME, LATER, '2026-12-20 Third.md', 'My note.md'].sort());
+    it('leaves the earlier file when it is changed while the new one is being written', async () => {
+        const first = await writeExport(dir, NAME, doc('s1'), 's1');
+        const realRename = fsp.rename;
+        vi.spyOn(fsp, 'rename').mockImplementationOnce(async (from, to) => {
+            // The user saves the earlier file at this moment.
+            fs.appendFileSync(first.path, '\nmy own line\n');
+            setModified(first.path, 60_000);
+            return realRename(from, to);
+        });
+        await writeExport(dir, LATER, doc('s1', 'more'), 's1');
+        expect(names()).toEqual([NAME, LATER]);
+        expect(fs.readFileSync(first.path, 'utf8')).toContain('my own line');
+    });
 
+    it('leaves what sits at the earlier path when it is no longer this session\'s export', async () => {
+        // Another session's export has taken the name.
+        const first = await writeExport(dir, NAME, doc('s1'), 's1');
+        fs.rmSync(first.path);
+        await writeExport(dir, NAME, doc('s2'), 's2');
+        const second = await writeExport(dir, LATER, doc('s1'), 's1');
+        expect(fs.readFileSync(first.path, 'utf8')).toBe(doc('s2'));
+
+        // The user has written a note of their own over it.
+        fs.writeFileSync(second.path, '# My own note\n');
+        await writeExport(dir, '2026-12-20 Third.md', doc('s1'), 's1');
+        expect(fs.readFileSync(second.path, 'utf8')).toBe('# My own note\n');
+    });
+
+    it('leaves a file in another folder, and a link at the earlier path even to an export of this session', async () => {
         const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), 'epsilon-export-'));
         try {
             const far = await writeExport(elsewhere, NAME, doc('s1'), 's1');
-            await writeExport(dir, '2026-12-20 Fourth.md', doc('s1'), 's1', far.path);
+            const first = await writeExport(dir, NAME, doc('s1'), 's1');
             expect(fs.existsSync(far.path)).toBe(true);
+
+            fs.rmSync(first.path);
+            fs.symlinkSync(far.path, first.path);
+            await writeExport(dir, LATER, doc('s1', 'more'), 's1');
+            expect(names()).toEqual([NAME, LATER]);
+            expect(fs.lstatSync(first.path).isSymbolicLink()).toBe(true);
         } finally {
             fs.rmSync(elsewhere, { recursive: true, force: true });
         }
     });
 
-    it('keeps the earlier file when the new one cannot be written', async () => {
+    it('leaves the earlier file when it cannot be looked at', async () => {
         const first = await writeExport(dir, NAME, doc('s1'), 's1');
-        const rename = vi.spyOn(require('fs/promises'), 'rename').mockRejectedValueOnce(new Error('disk full'));
-        await expect(writeExport(dir, LATER, doc('s1'), 's1', first.path)).rejects.toThrow('disk full');
+        const realLstat = fsp.lstat;
+        vi.spyOn(fsp, 'lstat').mockImplementation((file, ...rest) => (file === first.path
+            ? Promise.reject(Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' }))
+            : realLstat(file, ...rest)));
+        await writeExport(dir, LATER, doc('s1', 'more'), 's1');
+        expect(names()).toEqual([NAME, LATER]);
+    });
+
+    it('still reports the new file when the earlier one cannot be removed', async () => {
+        await writeExport(dir, NAME, doc('s1'), 's1');
+        vi.spyOn(fsp, 'rm').mockRejectedValueOnce(Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' }));
+        const second = await writeExport(dir, LATER, doc('s1', 'more'), 's1');
+        expect(second.path).toBe(path.join(dir, LATER));
+        expect(names()).toEqual([NAME, LATER]);
+    });
+
+    it('keeps the earlier file when the new one cannot be written', async () => {
+        await writeExport(dir, NAME, doc('s1'), 's1');
+        const rename = vi.spyOn(fsp, 'rename').mockRejectedValueOnce(new Error('disk full'));
+        await expect(writeExport(dir, LATER, doc('s1'), 's1')).rejects.toThrow('disk full');
         rename.mockRestore();
         expect(names()).toEqual([NAME]);
     });
 
     it('keeps the file when the new name differs only in its capitals', async () => {
-        const first = await writeExport(dir, NAME, doc('s1'), 's1');
-        const second = await writeExport(dir, NAME.replace('Pricing changes', 'Pricing Changes'), doc('s1', 'more'), 's1', first.path);
-        // One file either way. Where case is ignored (a Mac's default) the two names are one file, replaced in
-        // place; removing "the earlier one" there would remove the export. Where it is not, the earlier one goes.
-        expect(names()).toHaveLength(1);
+        await writeExport(dir, NAME, doc('s1'), 's1');
+        const ignoresCase = fs.existsSync(path.join(dir, NAME.toUpperCase()));
+        const second = await writeExport(dir, NAME.replace('Pricing changes', 'Pricing Changes'), doc('s1', 'more'), 's1');
+        // Where case is ignored (a Mac's default) the two names are one file, replaced in place: removing "the
+        // earlier one" there would remove the export. Where it is not, both stay: names this close are never
+        // told apart, because not every network share can be trusted to.
+        expect(names()).toHaveLength(ignoresCase ? 1 : 2);
         expect(fs.readFileSync(second.path, 'utf8')).toBe(doc('s1', 'more'));
+    });
+
+    it('does not trust file numbers to tell apart two names that differ only in their capitals', async () => {
+        // Some network shares make up a file's number from its name: one file then shows a number per spelling.
+        const numberOf = file => BigInt(`0x${require('node:crypto').createHash('md5').update(path.basename(file)).digest('hex').slice(0, 12)}`);
+        const realLstat = fsp.lstat;
+        vi.spyOn(fsp, 'lstat').mockImplementation(async (file, options) => {
+            const real = await realLstat(file, options);
+            return options && options.bigint ? { dev: real.dev, ino: numberOf(file) } : real;
+        });
+        await writeExport(dir, NAME, doc('s1'), 's1');
+        const ignoresCase = fs.existsSync(path.join(dir, NAME.toUpperCase()));
+        const second = await writeExport(dir, NAME.replace('Pricing changes', 'Pricing Changes'), doc('s1', 'more'), 's1');
+        expect(names()).toHaveLength(ignoresCase ? 1 : 2);
+        expect(fs.readFileSync(second.path, 'utf8')).toBe(doc('s1', 'more'));
+    });
+
+    it('looks at one file at a time', async () => {
+        // On a volume that has stopped answering, every look in flight holds one of Node's four file threads.
+        let inFlight = 0;
+        let most = 0;
+        const realLstat = fsp.lstat;
+        vi.spyOn(fsp, 'lstat').mockImplementation(async (...args) => {
+            most = Math.max(most, ++inFlight);
+            try { return await realLstat(...args); } finally { inFlight -= 1; }
+        });
+        await writeExport(dir, NAME, doc('s1'), 's1');
+        await writeExport(dir, LATER, doc('s1', 'more'), 's1');
+        expect(names()).toEqual([LATER]);
+        expect(most).toBe(1);
     });
 
     it('never removes a second name of the file it is replacing', async () => {
         // A hard link gives one file two names on any volume, as ignoring case does on some.
         const first = await writeExport(dir, NAME, doc('s1'), 's1');
         fs.linkSync(first.path, path.join(dir, LATER));
-        const second = await writeExport(dir, LATER, doc('s1', 'more'), 's1', first.path);
+        const second = await writeExport(dir, LATER, doc('s1', 'more'), 's1');
         expect(names()).toEqual([NAME, LATER]);
         expect(fs.readFileSync(second.path, 'utf8')).toBe(doc('s1', 'more'));
     });
 
     it('removes the earlier file also when the new name already holds an older export of this session', async () => {
-        await writeExport(dir, LATER, doc('s1', 'from an earlier run'), 's1');
-        const first = await writeExport(dir, NAME, doc('s1'), 's1');
-        const second = await writeExport(dir, LATER, doc('s1', 'more'), 's1', first.path);
+        // Left by an earlier run of the app: nothing remembers it, but it is this session's and untouched.
+        fs.writeFileSync(path.join(dir, LATER), doc('s1', 'from an earlier run'));
+        setModified(path.join(dir, LATER), 0);
+        await writeExport(dir, NAME, doc('s1'), 's1');
+        const second = await writeExport(dir, LATER, doc('s1', 'more'), 's1');
         expect(names()).toEqual([LATER]);
         expect(fs.readFileSync(second.path, 'utf8')).toBe(doc('s1', 'more'));
     });
 
     it('replaces in place when the name has not changed', async () => {
         const first = await writeExport(dir, NAME, doc('s1'), 's1');
-        const again = await writeExport(dir, NAME, doc('s1', 'more'), 's1', first.path);
+        const again = await writeExport(dir, NAME, doc('s1', 'more'), 's1');
         expect(again.path).toBe(first.path);
         expect(names()).toEqual([NAME]);
         expect(fs.readFileSync(first.path, 'utf8')).toBe(doc('s1', 'more'));

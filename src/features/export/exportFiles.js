@@ -28,6 +28,11 @@ const MAX_CANDIDATES = 99;
 // How long work waits for earlier work on the same folder before it gives up.
 const BUSY_WAIT_MS = 2000;
 
+// The file each session's last export wrote, for as long as the app runs. A session's title follows the live
+// summary until the session closes, and the file name follows the title: the next export under another name
+// removes this file, so a session keeps one. Read and set inside the folder's turn only.
+const lastWritten = new Map();
+
 function exportError(code, message) {
     const error = new Error(message);
     error.code = code;
@@ -155,16 +160,21 @@ async function stampExportTime(file, markdown) {
 const isPlainName = name => Boolean(name) && name === path.basename(name) && name !== '.' && name !== '..';
 
 /**
- * True when both paths exist and name one file. Comparing the two as text is
+ * True when the two paths name one file, or may. Comparing them as text is
  * not enough: a volume that ignores case (the default on a Mac) gives a file
  * as many spellings as its name has letters.
  */
 async function isSameFile(a, b) {
+    // Some network shares make up a file's number from its name. Two names that differ only in their capitals
+    // are taken for one file whatever the numbers say: a wrong guess leaves a file behind and never removes one.
+    if (a.normalize('NFC').toLowerCase() === b.normalize('NFC').toLowerCase()) return true;
     const look = file => fs.lstat(file, { bigint: true }).catch(error => {
         if (error.code === 'ENOENT') return null;
         throw error;
     });
-    const [first, second] = await Promise.all([look(a), look(b)]);
+    // One after the other: on a volume that has stopped answering, each call in flight holds a file thread.
+    const first = await look(a);
+    const second = first && await look(b);
     return Boolean(first && second) && first.dev === second.dev && first.ino === second.ino;
 }
 
@@ -192,19 +202,21 @@ async function isSuperseded(previous, target, dir, sessionId) {
  * to a temp file of its own and is renamed over.
  *
  * A session's title can change between two exports (it follows the live
- * summary until the session closes), and the file name with it. Pass the path
- * of the session's last export as `previousPath`: once the new file is in
- * place, the old one is removed if nobody has changed it, so the session
- * keeps one file. A file the user has edited stays.
+ * summary until the session closes), and the file name with it. Once the new
+ * file is in place, the file this session's last export wrote is removed if
+ * nobody has changed it, so the session keeps one file. A file the user has
+ * edited stays.
  *
  * @returns {Promise<{ path: string }>}
  */
-async function writeExport(dir, fileName, markdown, sessionId, previousPath = null) {
+async function writeExport(dir, fileName, markdown, sessionId) {
     if (!isPlainName(fileName)) throw exportError('bad_file_name', `Not a file name: ${fileName}`);
     return inTurn(dir, async () => {
         await requireFolder(dir);
         const target = await pickTargetPath(dir, fileName, sessionId);
-        const superseded = await isSuperseded(previousPath, target, dir, sessionId);
+        // Read here, inside the folder's turn: an export of this session that was ahead in the queue has set it by now.
+        const previous = lastWritten.get(sessionId);
+        const superseded = await isSuperseded(previous, target, dir, sessionId);
         const temp = tempPath(dir, 'export');
         try {
             await fs.writeFile(temp, markdown, 'utf8');
@@ -214,7 +226,11 @@ async function writeExport(dir, fileName, markdown, sessionId, previousPath = nu
             await fs.rm(temp, { force: true }).catch(() => {});
             throw error;
         }
-        if (superseded) await fs.rm(previousPath, { force: true }).catch(() => {});
+        lastWritten.set(sessionId, target);
+        // Looked at again: a write takes as long as the volume likes, and the user may have saved the earlier file meanwhile.
+        if (superseded && await isSuperseded(previous, target, dir, sessionId)) {
+            await fs.rm(previous, { force: true }).catch(() => {});
+        }
         return { path: target };
     });
 }

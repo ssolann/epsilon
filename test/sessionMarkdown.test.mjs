@@ -214,6 +214,7 @@ describe('titles', () => {
     it('does not take the example in the prompt for a topic, and cuts a very long one', () => {
         expect(topicFromSummaryText('**Key Topic: [Topic Name]**')).toBe('');
         expect(topicFromSummaryText('**Key Topic: [WIP] Pricing**')).toBe('[WIP] Pricing');
+        expect(topicFromSummaryText('**Key Topic: [Q3] Planning [draft]**')).toBe('[Q3] Planning [draft]');
         expect(displayTitle(session(), { text: '**Key Topic: [Topic Name]**' }, OPTIONS)).toBe('Meeting 14.02');
         const long = topicFromSummaryText(`**Key Topic: ${'word '.repeat(60).trim()}**`);
         expect(long).toHaveLength(79);
@@ -352,6 +353,25 @@ describe('a meeting that began after its session was opened', () => {
         // The second in which listening began counts as the meeting.
         const sameSecond = { ...parts, aiMessages: [{ role: 'user', content: 'same second', sent_at: listenSecond }] };
         expect(renderSessionMarkdown(sameSecond, OPTIONS)).toContain('**[00:00] same second**');
+        // An answer that came long after a question from before the meeting does not lengthen the meeting.
+        const lateAnswer = {
+            session: parts.session,
+            transcripts: [{ speaker: 'Me', text: 'hello', started_at_ms: listenSecond * 1000 + 12_000, ended_at_ms: listenSecond * 1000 + 14_000 }],
+            aiMessages: [
+                { role: 'user', content: 'asked just before', sent_at: listenSecond - 1 },
+                { role: 'assistant', content: 'answered fifty minutes later', sent_at: listenSecond + 3000 },
+            ],
+        };
+        expect(renderSessionMarkdown(lateAnswer, OPTIONS)).toContain('duration_minutes: 1\n');
+        // The answer to a question from the meeting does: the meeting was still going when it came.
+        const answeredLate = {
+            ...lateAnswer,
+            aiMessages: [
+                { role: 'user', content: 'asked in the meeting', sent_at: listenSecond + 20 },
+                { role: 'assistant', content: 'answered five minutes later', sent_at: listenSecond + 320 },
+            ],
+        };
+        expect(renderSessionMarkdown(answeredLate, OPTIONS)).toContain('duration_minutes: 5\n');
         // A question with no time cannot be judged, so it stays.
         const untimed = { ...parts, aiMessages: [{ role: 'user', content: 'no time stored' }] };
         expect(renderSessionMarkdown(untimed, OPTIONS)).toContain('**[00:00] no time stored**');

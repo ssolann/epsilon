@@ -99,7 +99,7 @@ function formatOffset(ms) {
 function topicFromSummaryText(text) {
     const match = /\*\*Key Topic:\s*(.+?)\*\*/.exec(String(text || ''));
     const topic = match ? match[1].trim().replace(/:$/, '').trim() : '';
-    return /^\[.*\]$/.test(topic) ? '' : fitTitle(topic);
+    return /^\[[^\[\]]*\]$/.test(topic) ? '' : fitTitle(topic);
 }
 
 /**
@@ -236,7 +236,8 @@ function followUpsSection(summary) {
     return ['## Suggested follow-ups', '', ...questions.map(q => `- ${q}`)].join('\n');
 }
 
-function askSection(aiMessages, startMs) {
+/** The meeting's questions, each with the answer that followed it: `atMs` when it was asked, `lastMs` when it was last heard of. */
+function askPairs(aiMessages, startMs) {
     const ordered = aiMessages
         .map((message, index) => ({ message, index }))
         .sort((a, b) => (a.message.sent_at || 0) - (b.message.sent_at || 0) || a.index - b.index)
@@ -244,18 +245,24 @@ function askSection(aiMessages, startMs) {
     const pairs = [];
     let open = null;
     for (const message of ordered) {
+        const atMs = (Number(message.sent_at) || 0) * 1000;
         if (message.role === 'user') {
-            open = { atMs: (Number(message.sent_at) || 0) * 1000, question: message.content, answer: null };
+            open = { atMs, lastMs: atMs, question: message.content, answer: null };
             pairs.push(open);
         } else if (message.role === 'assistant' && open) {
             open.answer = message.content;
+            open.lastMs = Math.max(open.lastMs, atMs);
             open = null;
         }
     }
     // A question from before listening began belongs to the chat before the meeting, and so does
     // its answer. `sent_at` is in whole seconds, so the second in which listening began counts as after.
     // A question with no time stays: there is nothing to judge it by.
-    const inMeeting = pairs.filter(pair => !pair.atMs || pair.atMs >= Math.floor(startMs / 1000) * 1000);
+    return pairs.filter(pair => !pair.atMs || pair.atMs >= Math.floor(startMs / 1000) * 1000);
+}
+
+function askSection(aiMessages, startMs) {
+    const inMeeting = askPairs(aiMessages, startMs);
     if (!inMeeting.length) return null;
     const blocks = inMeeting.map(pair => {
         const answer = String(pair.answer || '').trim() || '(no answer recorded)';
@@ -311,7 +318,8 @@ function renderSessionMarkdown(parts, options = {}) {
 
     const startMs = sessionStartMs(session);
     // A loop, not Math.max(...times): a long session has more turns than a call takes arguments.
-    const lastActivityMs = [...transcripts.map(turnEndMs), ...aiMessages.map(m => (Number(m.sent_at) || 0) * 1000)]
+    // Only what is in the document counts: an answer to a question from before the meeting is not part of it.
+    const lastActivityMs = [...transcripts.map(turnEndMs), ...askPairs(aiMessages, startMs).map(pair => pair.lastMs)]
         .reduce((latest, ms) => Math.max(latest, ms), startMs);
     const title = displayTitle(session, summary, { utcOffsetMinutes });
 

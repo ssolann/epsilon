@@ -27,10 +27,8 @@ const EXPORT_WAIT_MS = 5000;
 // How long an auto-export waits before it records that the folder is not answering. Nobody is waiting on this
 // one (the close path gives up on it sooner), so it can be patient with a share that is waking up.
 const AUTO_EXPORT_WAIT_MS = 10000;
-
-// The file each session's last export wrote, for as long as the app runs. A session's title follows the live
-// summary, so a later export can carry a new name: writeExport is told about the earlier file and removes it.
-const lastExportPath = new Map();
+// What an auto-export has on record from the moment it starts writing until it knows how the write ended.
+const UNFINISHED = 'the export did not finish';
 
 /** The live listen session if there is one, else the most recent listen session. */
 async function resolveSessionId(liveSessionId) {
@@ -72,13 +70,6 @@ function render(parts, options) {
     };
 }
 
-/** Writes a session's file, in place of the one its last export wrote. */
-async function writeToFolder(folder, fileName, markdown, id) {
-    const written = await writeExport(folder, fileName, markdown, id, lastExportPath.get(id));
-    lastExportPath.set(id, written.path);
-    return written;
-}
-
 /** @returns {Promise<{ message: string } | { id: string, settings: object, markdown: string, fileName: string }>} */
 async function prepare(liveSessionId) {
     const id = await resolveSessionId(liveSessionId);
@@ -111,7 +102,7 @@ async function exportCurrentSession(liveSessionId) {
         const ready = await prepare(liveSessionId);
         if (ready.message) return { success: false, message: ready.message };
         if (!ready.settings.exportFolder) return { success: false, message: MESSAGES.noFolder };
-        const written = await within(EXPORT_WAIT_MS, writeToFolder(ready.settings.exportFolder, ready.fileName, ready.markdown, ready.id));
+        const written = await within(EXPORT_WAIT_MS, writeExport(ready.settings.exportFolder, ready.fileName, ready.markdown, ready.id));
         return { success: true, message: `Saved: ${path.basename(written.path)}`, path: written.path };
     } catch (error) {
         console.error('[Export] export failed:', error);
@@ -126,10 +117,13 @@ let autoExportAttempts = 0;
  * Saves how an auto-export ended, for the preferences page. Never throws:
  * the file is written or not whatever happens to this note about it.
  */
-async function recordLastResult(result, attempt) {
+async function recordLastResult(result, attempt, folder) {
     // An export that ends late (its volume hung) must not replace the result of one that started after it.
     if (attempt !== autoExportAttempts) return;
     try {
+        // The line on the preferences page is about the folder shown there, and the user may have chosen another since.
+        const current = await settingsService.getSettings();
+        if (current.exportFolder !== folder) return;
         const exportLastResult = { ok: result.success, path: result.path || '', error: result.error || '', at: Date.now() };
         const saved = await settingsService.saveSettings({ exportLastResult });
         if (saved && saved.success === false) console.error('[Export] could not record the result:', saved.error);
@@ -141,9 +135,10 @@ async function recordLastResult(result, attempt) {
 /**
  * Called when a listen session ends. Does nothing unless the user turned
  * auto-export on and chose a folder. Once it has something to write, it
- * records how the write ended for the preferences page: after
- * AUTO_EXPORT_WAIT_MS at the latest, so a folder that never answers leaves a
- * failure to read and not the last success. Never throws.
+ * keeps the preferences page told: "did not finish" before the write, then
+ * how the write ended, after AUTO_EXPORT_WAIT_MS at the latest. A folder that
+ * never answers therefore leaves a failure to read and not the last success,
+ * also when the app quits meanwhile. Never throws.
  */
 async function autoExport(id) {
     let parts;
@@ -162,11 +157,15 @@ async function autoExport(id) {
     }
 
     const attempt = ++autoExportAttempts;
+    const folder = settings.exportFolder;
+    // Said before the write begins and replaced by how it ends. If the app quits while the folder is not
+    // answering, this is what the preferences page shows at the next launch, and not the last success.
+    await recordLastResult({ success: false, error: UNFINISHED }, attempt, folder);
     let result;
     let writing = null;
     try {
         const { markdown, fileName } = render(parts, options);
-        writing = writeToFolder(settings.exportFolder, fileName, markdown, id);
+        writing = writeExport(folder, fileName, markdown, id);
         const written = await within(AUTO_EXPORT_WAIT_MS, writing);
         result = { success: true, path: written.path };
     } catch (error) {
@@ -174,10 +173,10 @@ async function autoExport(id) {
         result = { success: false, error: failureText(error) };
         // The wait ran out, but the write goes on. If the folder answers after all, the file is there: say so.
         if (writing && error.code === 'ETIMEDOUT') {
-            writing.then(written => recordLastResult({ success: true, path: written.path }, attempt), () => {});
+            writing.then(written => recordLastResult({ success: true, path: written.path }, attempt, folder), () => {});
         }
     }
-    await recordLastResult(result, attempt);
+    await recordLastResult(result, attempt, folder);
     return result;
 }
 
