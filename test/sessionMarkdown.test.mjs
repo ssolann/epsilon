@@ -263,3 +263,56 @@ describe('readExportHeader', () => {
         expect(readExportHeader('---\nepsilon_session: "abc"\n---\n')).toEqual({ sessionId: 'abc', exportedAtMs: null });
     });
 });
+
+describe('text that could break the document', () => {
+    const render = parts => renderSessionMarkdown({ session: session(), ...parts }, OPTIONS);
+
+    it('keeps a summary line that starts like a heading, quote, list or rule inside its bullet', () => {
+        const markdown = render({ summary: summary({ tldr: '# head\n- item\n> quote\n1. first\n---\n**Bold** stays', bullet_json: '[]', action_json: '[]' }) });
+        expect(markdown).toContain('- \\# head\n- \\- item\n- \\> quote\n- 1\\. first\n- \\---\n- **Bold** stays\n');
+    });
+
+    it('keeps a follow-up that starts with a list marker inside its bullet', () => {
+        const markdown = render({ summary: summary({ action_json: JSON.stringify(['❓ - is this a list?']) }) });
+        expect(markdown).toContain('## Suggested follow-ups\n\n- \\- is this a list?\n');
+    });
+
+    it('keeps a question bold when it holds stars or ends in a backslash', () => {
+        const markdown = render({ aiMessages: [{ role: 'user', content: 'what does **kwargs do in C:\\', sent_at: START + 5 }] });
+        expect(markdown).toContain('**[00:05] what does \\*\\*kwargs do in C:\\\\**\n');
+    });
+
+    it('prints time zones that are not whole hours', () => {
+        expect(renderSessionMarkdown({ session: session() }, { ...OPTIONS, utcOffsetMinutes: 330 })).toContain('date: "2026-12-21T00:32:11+05:30"');
+        expect(renderSessionMarkdown({ session: session() }, { ...OPTIONS, utcOffsetMinutes: -570 })).toContain('date: "2026-12-20T09:32:11-09:30"');
+    });
+
+    it('measures a very long session without running out of stack', () => {
+        const transcripts = Array.from({ length: 200_000 }, (_, i) => turn('Me', 'x', i));
+        expect(() => renderSessionMarkdown({ session: session(), transcripts }, { ...OPTIONS, includeTranscript: false })).not.toThrow();
+    });
+});
+
+describe('file name limits', () => {
+    it('never cuts inside a character', () => {
+        expect(sanitizeFileName('a'.repeat(79) + '👍🏽' + 'b'.repeat(5))).toBe('a'.repeat(79) + '👍🏽');
+    });
+
+    it('stays within 200 bytes, which leaves room for the date and a suffix in a 255-byte file name', () => {
+        const name = sanitizeFileName('会'.repeat(100));
+        expect(name).toBe('会'.repeat(66));
+        expect(new TextEncoder().encode(name).length).toBeLessThanOrEqual(200);
+    });
+
+    it('drops characters that hide a name or make it read backwards', () => {
+        expect(sanitizeFileName('\u200b\u200b')).toBe('Meeting');
+        expect(sanitizeFileName('plan\u202e txt')).toBe('plan txt');
+    });
+});
+
+describe('readExportHeader and line endings', () => {
+    it('reads a header saved with CRLF line endings', () => {
+        const text = '---\r\nepsilon_session: "s1"\r\nexported_at: "2026-12-20T14:50:03-05:00"\r\n---\r\n\r\n# Title\r\n';
+        expect(readExportHeader(text)).toEqual({ sessionId: 's1', exportedAtMs: Date.UTC(2026, 11, 20, 19, 50, 3) });
+    });
+});

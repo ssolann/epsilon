@@ -20,6 +20,7 @@ stub('../src/features/common/services/authService', { getCurrentUserId: () => 'u
 
 const sttRepository = require('../src/features/listen/stt/repositories');
 const sessionRepository = require('../src/features/common/repositories/session');
+const askRepository = require('../src/features/ask/repositories');
 const LATEST_SCHEMA = require('../src/features/common/config/schema');
 
 /** Column name -> bound value for the last INSERT. */
@@ -82,5 +83,13 @@ describe('sessionRepository.getLatestListen', () => {
         expect(params).toEqual(['default_user']);
         expect(sql).toMatch(/session_type = 'listen'/);
         expect(sql).toMatch(/ORDER BY started_at DESC, rowid DESC\s+LIMIT 1/);
+    });
+});
+
+describe('askRepository.getAllAiMessagesBySessionId', () => {
+    it('reads messages back in the order they were saved when two share a second', () => {
+        askRepository.getAllAiMessagesBySessionId('s1');
+        expect(calls.at(-1).params).toEqual(['s1']);
+        expect(calls.at(-1).sql).toMatch(/ORDER BY sent_at ASC, rowid ASC/);
     });
 });

@@ -18,7 +18,8 @@ function addAiMessage({ uid, sessionId, role, content, model = 'unknown' }) {
 
 function getAllAiMessagesBySessionId(sessionId) {
     const db = sqliteClient.getDb();
-    const query = "SELECT * FROM ai_messages WHERE session_id = ? ORDER BY sent_at ASC";
+    // sent_at is in whole seconds. rowid keeps a question ahead of an answer saved in the same second.
+    const query = "SELECT * FROM ai_messages WHERE session_id = ? ORDER BY sent_at ASC, rowid ASC";
     return db.prepare(query).all(sessionId);
 }
 
