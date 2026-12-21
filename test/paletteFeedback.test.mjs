@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
-const { feedbackText, createRunTracker } = require('../src/features/shortcuts/paletteFeedback');
+const { feedbackText, createRunTracker, dismissesNotice, applyKeybinds } = require('../src/features/shortcuts/paletteFeedback');
 
 describe('feedbackText', () => {
     it('prefers the message, then the error', () => {
@@ -49,5 +49,44 @@ describe('createRunTracker', () => {
         expect(runs.settle(second)).toBe(true);
         expect(runs.settle(undefined)).toBe(false);
         expect(runs.settle(0)).toBe(false);
+    });
+});
+
+describe('dismissesNotice', () => {
+    it('closes on Escape at once, and on any other key after the first moment', () => {
+        expect(dismissesNotice({ key: 'Escape' }, 0)).toBe(true);
+        expect(dismissesNotice({ key: 'Enter' }, 0)).toBe(false);
+        expect(dismissesNotice({ key: 'Enter' }, 249)).toBe(false);
+        expect(dismissesNotice({ key: 'Enter' }, 250)).toBe(true);
+        expect(dismissesNotice({ key: 'a' }, 600)).toBe(true);
+    });
+
+    it('ignores a key that is only held: a modifier, or an auto-repeat', () => {
+        for (const key of ['Shift', 'Meta', 'Control', 'Alt']) expect(dismissesNotice({ key }, 600)).toBe(false);
+        expect(dismissesNotice({ key: 'Enter', repeat: true }, 600)).toBe(false);
+        expect(dismissesNotice({}, 600)).toBe(false);
+        expect(dismissesNotice(undefined, 600)).toBe(false);
+    });
+});
+
+describe('applyKeybinds', () => {
+    const items = [
+        { id: 'newChat', label: 'New chat', accelerator: 'Cmd+N' },
+        { id: 'exportSession', label: 'Export session to folder', accelerator: '', feedback: true },
+        { id: 'quietCommand', label: 'A command that reports nothing', accelerator: '', feedback: false },
+    ];
+
+    it('draws a stored keybind on an action and never on a command', () => {
+        const next = applyKeybinds(items, { newChat: 'Cmd+Shift+N', exportSession: 'Cmd+E', quietCommand: 'Cmd+J' });
+        expect(next[0].accelerator).toBe('Cmd+Shift+N');
+        expect(next[1]).toBe(items[1]);
+        expect(next[2]).toBe(items[2]);
+        expect(next.map(item => item.accelerator)).toEqual(['Cmd+Shift+N', '', '']);
+    });
+
+    it('keeps the key an action has when none is stored, and the items when there are no keybinds', () => {
+        expect(applyKeybinds(items, {})[0].accelerator).toBe('Cmd+N');
+        expect(applyKeybinds(items, null)).toBe(items);
+        expect(applyKeybinds(items, undefined)).toBe(items);
     });
 });

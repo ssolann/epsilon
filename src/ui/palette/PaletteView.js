@@ -1,6 +1,6 @@
 import { html, css, LitElement } from '../assets/lit-core-2.7.4.min.js';
 import { accelGlyphs } from '../../features/shortcuts/accelerator.js';
-import { feedbackText, createRunTracker } from '../../features/shortcuts/paletteFeedback.js';
+import { feedbackText, createRunTracker, dismissesNotice, applyKeybinds } from '../../features/shortcuts/paletteFeedback.js';
 import { overlayTokens, overlayPanel, overlayControls } from '../styles/tokens.js';
 
 /** Pure filter, duplicated from src/features/shortcuts/actions.js (renderer has no require). */
@@ -56,7 +56,7 @@ export class PaletteView extends LitElement {
         .row span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
         .keys { display: flex; gap: 4px; flex: 0 0 auto; }
         .empty { padding: 20px; text-align: center; font-size: 13px; color: var(--text-2); }
-        .notice { padding: 20px; text-align: center; font-size: 13px; color: var(--text); }
+        .notice { padding: 20px; text-align: center; font-size: 13px; color: var(--text); overflow-wrap: anywhere; }
     `];
 
     static properties = {
@@ -74,6 +74,7 @@ export class PaletteView extends LitElement {
         this.notice = '';
         this._runs = createRunTracker();
         this._noticeTimer = null;
+        this._noticeAt = 0;
         this._onLoad = (_event, items) => {
             this._clearNotice();
             this.items = Array.isArray(items) ? items : [];
@@ -83,8 +84,8 @@ export class PaletteView extends LitElement {
         };
         this._onShortcutsUpdated = (_event, keybinds) => {
             if (!keybinds) return;
-            // A palette-only command (it carries `feedback`) never has a key, whatever is stored under its id.
-            this.items = this.items.map(item => ('feedback' in item ? item : { ...item, accelerator: keybinds[item.id] || item.accelerator }));
+            // A palette-only command never has a key, whatever is stored under its id.
+            this.items = applyKeybinds(this.items, keybinds);
         };
         this._onWindowFocus = () => this._focusInput();
     }
@@ -116,6 +117,7 @@ export class PaletteView extends LitElement {
         requestAnimationFrame(() => this.shadowRoot?.querySelector('input')?.focus());
     }
 
+    /** Stops waiting for a command and takes its line off the screen. */
     _clearNotice() {
         clearTimeout(this._noticeTimer);
         this._noticeTimer = null;
@@ -124,10 +126,11 @@ export class PaletteView extends LitElement {
     }
 
     _close() {
-        clearTimeout(this._noticeTimer);
-        this._noticeTimer = null;
         // A command still running is no longer waited for: its answer has nowhere to show.
-        this._runs.reset();
+        this._clearNotice();
+        // Back to an empty search before the window hides, so the next opening cannot start on this one's last frame.
+        this.query = '';
+        this.selectedIndex = 0;
         window.api?.palette?.close();
     }
 
@@ -150,8 +153,11 @@ export class PaletteView extends LitElement {
         } catch (error) {
             console.error('[PaletteView] runAction failed:', error);
         }
-        if (!this._runs.settle(ticket)) return; // the palette was closed or opened again while the command ran
+        // Dropped if the palette was closed or opened again while the command ran. If the window was hidden
+        // some other way (it lost focus), the line is set unseen and the next opening clears it.
+        if (!this._runs.settle(ticket)) return;
         this.notice = feedbackText(result);
+        this._noticeAt = performance.now();
         this._noticeTimer = setTimeout(() => this._close(), NOTICE_MS);
     }
 
@@ -162,9 +168,9 @@ export class PaletteView extends LitElement {
 
     _onKeyDown(e) {
         if (this.notice) {
-            // Any key dismisses the result.
+            // The result is on screen: a key closes it or does nothing, and never reaches the list.
             e.preventDefault();
-            this._close();
+            if (dismissesNotice(e, performance.now() - this._noticeAt)) this._close();
             return;
         }
         const items = this.visibleItems;
