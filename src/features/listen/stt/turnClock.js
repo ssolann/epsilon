@@ -3,7 +3,8 @@
  *
  * Pure: the caller supplies the clock. A turn opens at the first `note` and
  * closes at `take`, which is what the completion debounce calls when it
- * decides the speaker has finished.
+ * decides the speaker has finished. `forget` drops a turn whose text was
+ * taken back before it could be saved.
  */
 class TurnClock {
     constructor() {
@@ -22,6 +23,11 @@ class TurnClock {
         const turn = this.turns.get(speaker);
         this.turns.delete(speaker);
         return turn ? { ...turn } : { startedAtMs: nowMs, endedAtMs: nowMs };
+    }
+
+    /** `speaker`'s turn came to nothing. Drop it, so the next `note` starts a new one. */
+    forget(speaker) {
+        this.turns.delete(speaker);
     }
 }
 

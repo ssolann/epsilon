@@ -95,8 +95,35 @@ class SttService {
         this.sendToRenderer('stt-update', payload);
     }
 
+    /**
+     * A provider's final result for an utterance came back empty, which takes
+     * back the partial it showed. Finals already buffered go on to be saved.
+     * With none, the turn never happened, and its start must not be carried
+     * into the speaker's next turn.
+     */
+    retractMyPartial() {
+        this.myCurrentUtterance = '';
+        if (!this.myCompletionBuffer) {
+            this.turnClock.forget('Me');
+        } else if (!this.myCompletionTimer) {
+            // The partial stopped the debounce. Start it again.
+            this.myCompletionTimer = setTimeout(() => this.flushMyCompletion(), COMPLETION_DEBOUNCE_MS);
+        }
+    }
+
+    retractTheirPartial() {
+        this.theirCurrentUtterance = '';
+        if (!this.theirCompletionBuffer) {
+            this.turnClock.forget('Them');
+        } else if (!this.theirCompletionTimer) {
+            // The partial stopped the debounce. Start it again.
+            this.theirCompletionTimer = setTimeout(() => this.flushTheirCompletion(), COMPLETION_DEBOUNCE_MS);
+        }
+    }
+
     flushMyCompletion() {
-        const finalText = (this.myCompletionBuffer + this.myCurrentUtterance).trim();
+        // Finals already buffered and a result still in progress are separate words.
+        const finalText = [this.myCompletionBuffer.trim(), this.myCurrentUtterance.trim()].filter(Boolean).join(' ');
         if (!this.modelInfo || !finalText) return;
         const timing = this.turnClock.take('Me', Date.now());
 
@@ -124,7 +151,8 @@ class SttService {
     }
 
     flushTheirCompletion() {
-        const finalText = (this.theirCompletionBuffer + this.theirCurrentUtterance).trim();
+        // Finals already buffered and a result still in progress are separate words.
+        const finalText = [this.theirCompletionBuffer.trim(), this.theirCurrentUtterance.trim()].filter(Boolean).join(' ');
         if (!this.modelInfo || !finalText) return;
         const timing = this.turnClock.take('Them', Date.now());
         
@@ -267,7 +295,11 @@ class SttService {
             // Deepgram 
             } else if (this.modelInfo.provider === 'deepgram') {
                 const text = message.channel?.alternatives?.[0]?.transcript;
-                if (!text || text.trim().length === 0) return;
+                if (!text || text.trim().length === 0) {
+                    // An empty final takes back the interim result shown before it.
+                    if (message.is_final) this.retractMyPartial();
+                    return;
+                }
 
                 const isFinal = message.is_final;
                 console.log(`[SttService-Me-Deepgram] Received: isFinal=${isFinal}, text="${text}"`);
@@ -318,6 +350,9 @@ class SttService {
                         const finalUtteranceText = text.trim();
                         this.myCurrentUtterance = '';
                         this.debounceMyCompletion(finalUtteranceText);
+                    } else {
+                        // An empty transcript takes back the deltas shown for this item.
+                        this.retractMyPartial();
                     }
                 }
             }
@@ -409,7 +444,11 @@ class SttService {
             // Deepgram
             } else if (this.modelInfo.provider === 'deepgram') {
                 const text = message.channel?.alternatives?.[0]?.transcript;
-                if (!text || text.trim().length === 0) return;
+                if (!text || text.trim().length === 0) {
+                    // An empty final takes back the interim result shown before it.
+                    if (message.is_final) this.retractTheirPartial();
+                    return;
+                }
 
                 const isFinal = message.is_final;
 
@@ -455,6 +494,9 @@ class SttService {
                         const finalUtteranceText = text.trim();
                         this.theirCurrentUtterance = '';
                         this.debounceTheirCompletion(finalUtteranceText);
+                    } else {
+                        // An empty transcript takes back the deltas shown for this item.
+                        this.retractTheirPartial();
                     }
                 }
             }
@@ -707,7 +749,6 @@ class SttService {
         // dropping it with the buffers below.
         this.flushMyCompletion();
         this.flushTheirCompletion();
-        this.turnClock = new TurnClock();
 
         const closePromises = [];
         if (this.mySttSession) {
@@ -722,7 +763,13 @@ class SttService {
         await Promise.all(closePromises);
         console.log('All STT sessions closed.');
 
-        // Reset state
+        // Reset state. A result that arrived while the sessions were closing may
+        // have started a debounce and a turn. Neither belongs to the next session.
+        if (this.myCompletionTimer) clearTimeout(this.myCompletionTimer);
+        if (this.theirCompletionTimer) clearTimeout(this.theirCompletionTimer);
+        this.myCompletionTimer = null;
+        this.theirCompletionTimer = null;
+        this.turnClock = new TurnClock();
         this.myCurrentUtterance = '';
         this.theirCurrentUtterance = '';
         this.myCompletionBuffer = '';
