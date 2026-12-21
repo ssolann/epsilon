@@ -10,7 +10,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-20-markdown-export-design.md`. Read it first.
 
-**Rehearsed:** On 2026-12-20 every task below was run in order on a copy of the working tree. Each test failed as stated before its change and passed after it; the full suite then passed (41 files, 411 tests) and the renderer built. The "Expected" lines are from that run. If you see something else, the tree has changed since: read before you continue.
+**Rehearsed:** On 2026-12-20 every task below was run in order on a copy of the working tree. Each test failed as stated before its change and passed after it; the full suite then passed (42 files, 417 tests) and the renderer built. The "Expected" lines are from that run. If you see something else, the tree has changed since: read before you continue.
 
 **Conventions for this repo:**
 - Tests are `test/*.test.mjs`, run with `npx vitest run <file>`. They load CommonJS modules with `createRequire` and replace a module by seeding `require.cache` before requiring the module under test (the pattern is in `test/listenServiceCapture.test.mjs`). Vitest runs each file in its own process, so a seeded cache never leaks. Real `electron` and real `better-sqlite3` cannot load under vitest (`better-sqlite3` here is built for Electron's ABI), so tests stub both.
@@ -36,7 +36,7 @@ Created:
 | `src/features/export/exportService.js` | Loads a session's rows, renders them, and copies, writes or auto-exports the result. Records the last automatic export. |
 | `src/features/shortcuts/paletteFeedback.js` | The line the palette shows after a command that reports back. Pure; loaded by the renderer bundle and by tests. |
 | `src/features/settings/exportCopy.js` | The "Last export" line on the General page. Pure; loaded by the renderer bundle and by tests. |
-| `test/turnClock.test.mjs`, `test/sttTurnTiming.test.mjs`, `test/exportRepositories.test.mjs`, `test/sessionMarkdown.test.mjs`, `test/exportFiles.test.mjs`, `test/exportService.test.mjs`, `test/listenServiceFinish.test.mjs`, `test/shortcutsRunAction.test.mjs`, `test/paletteFeedback.test.mjs`, `test/exportSettings.test.mjs`, `test/exportCopy.test.mjs` | One test file per unit above, plus the changed behaviour of `sttService`, the repositories, `listenService`, `shortcutsService` and `settingsService`. |
+| `test/turnClock.test.mjs`, `test/sttTurnTiming.test.mjs`, `test/exportRepositories.test.mjs`, `test/sessionMarkdown.test.mjs`, `test/exportFiles.test.mjs`, `test/exportService.test.mjs`, `test/listenServiceFinish.test.mjs`, `test/summaryLateResult.test.mjs`, `test/shortcutsRunAction.test.mjs`, `test/paletteFeedback.test.mjs`, `test/exportSettings.test.mjs`, `test/exportCopy.test.mjs` | One test file per unit above, plus the changed behaviour of `sttService`, the repositories, `listenService`, `summaryService`, `shortcutsService` and `settingsService`. |
 
 Modified:
 
@@ -47,7 +47,8 @@ Modified:
 | `src/features/listen/stt/repositories/sqlite.repository.js`, `index.js` | `addTranscript` stores the turn times; turns are read back by turn start. |
 | `src/features/common/repositories/session/sqlite.repository.js`, `index.js` | New `getLatestListen`. |
 | `src/features/ask/repositories/sqlite.repository.js` | Ask messages come back in the order they were saved when two share a second. |
-| `src/features/listen/listenService.js` | Passes turn times to the repository; `closeSession` waits for pending turn saves, then titles and auto-exports the session in new `finishSession`. |
+| `src/features/listen/listenService.js` | Passes turn times to the repository; a turn is saved to the session it was said in; `closeSession` waits for pending turn saves, then titles and auto-exports the session in new `finishSession`. |
+| `src/features/listen/summary/summaryService.js` | A summary is saved to the session its analysis was started for, and the save is awaited; a summary that arrives after another session began goes no further. |
 | `src/features/shortcuts/actions.js` | New `PALETTE_COMMANDS`; `paletteItems` lists them after the actions. |
 | `src/features/shortcuts/shortcutsService.js` | Handlers for the two commands; `runAction` returns what a handler reports. |
 | `src/ui/palette/PaletteView.js` | Shows a command's result for 1.2 s before closing. |
@@ -2712,11 +2713,15 @@ git commit -m "Export: copy a session, write it to the export folder, or auto-ex
 
 **Files:**
 - Modify: `src/features/listen/listenService.js`
+- Modify: `src/features/listen/summary/summaryService.js`
 - Test: `test/listenServiceFinish.test.mjs`
+- Test: `test/summaryLateResult.test.mjs`
 
-`closeSession()` runs on Stop, on a capture failure, and inside the app's `before-quit` handler. It must never fail or hang because of the export, so `finishSession` catches everything and stops waiting for the export after 3 seconds. Order inside `closeSession` matters: the STT sessions close first (Task 2 makes that flush a pending turn), then the close waits for every turn save still in flight, and only then is the session id cleared. `saveConversationTurn` refuses to save without a session id.
+`closeSession()` runs on Stop, on a capture failure, and inside the app's `before-quit` handler. It must never fail or hang because of the export, so `finishSession` catches everything and stops waiting for the export after 3 seconds. Order inside `closeSession` matters: the STT sessions close first (Task 2 makes that flush a pending turn), then the close waits for every turn save still in flight, and only then is the session id cleared. `saveConversationTurn` refuses to save without a session id, and reads the id once, so a turn whose save outlasts its session is still stored with that session.
 
-- [ ] **Step 1: Write the failing test**
+The title and the summary in the exported file come from the session's summary row, so that row has to belong to the right meeting. `summaryService` asks a model for a summary while the meeting goes on, and the answer can arrive after Stop, even after the next session has begun. Before this task it was saved to whichever session was live when it arrived. This task saves it to the session the analysis was started for and keeps it out of the session that is live by then. The title and the automatic export do not wait for such an answer: they use the summary that is stored when the session closes.
+
+- [ ] **Step 1: Write the failing tests**
 
 ```js
 // test/listenServiceFinish.test.mjs
@@ -2780,7 +2785,8 @@ afterEach(() => {
 describe('listenService: a completed turn', () => {
     it('is saved with the times the STT service reports', async () => {
         listenService.sttService.onTranscriptionComplete('Me', ' hello there ', { startedAtMs: 1000, endedAtMs: 1800 });
-        await listenService.turnSaves;
+        // One flat promise with no value, however many turns a meeting has.
+        expect(await listenService.turnSaves).toBeUndefined();
         expect(sttRepository.addTranscript).toHaveBeenCalledWith({
             sessionId: 's1', speaker: 'Me', text: 'hello there', startedAtMs: 1000, endedAtMs: 1800,
         });
@@ -2791,6 +2797,16 @@ describe('listenService: a completed turn', () => {
         expect(sttRepository.addTranscript).toHaveBeenCalledWith({
             sessionId: 's1', speaker: 'Them', text: 'hi', startedAtMs: undefined, endedAtMs: undefined,
         });
+    });
+
+    it('goes to the session it was said in, even if that session ends while it is being saved', async () => {
+        let finishTouch;
+        sessionRepository.touch.mockImplementationOnce(() => new Promise(resolve => { finishTouch = resolve; }));
+        const saving = listenService.saveConversationTurn('Me', 'last words', {});
+        listenService.currentSessionId = null;
+        finishTouch();
+        await saving;
+        expect(sttRepository.addTranscript).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 's1', text: 'last words' }));
     });
 });
 
@@ -2828,6 +2844,21 @@ describe('listenService: closing a session', () => {
         await closing;
         expect(sttRepository.addTranscript).toHaveBeenCalledTimes(2);
         expect(sessionRepository.end).toHaveBeenCalledWith('s1');
+    });
+
+    it('saves the turn the STT service flushes while it closes, before the session ends', async () => {
+        let finishSave;
+        sessionRepository.touch.mockImplementationOnce(() => new Promise(resolve => { finishSave = resolve; }));
+        listenService.sttService.closeSessions = vi.fn(async () => {
+            listenService.sttService.onTranscriptionComplete('Me', 'said just before Stop', { startedAtMs: 5000, endedAtMs: 6000 });
+        });
+        const closing = listenService.closeSession();
+        await new Promise(r => setTimeout(r, 0));
+        expect(sessionRepository.end).not.toHaveBeenCalled();
+        finishSave();
+        await closing;
+        expect(sttRepository.addTranscript).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 's1', text: 'said just before Stop' }));
+        expect(sttRepository.addTranscript.mock.invocationCallOrder[0]).toBeLessThan(sessionRepository.end.mock.invocationCallOrder[0]);
     });
 
     it('leaves a title the session already has', async () => {
@@ -2870,10 +2901,115 @@ describe('listenService: closing a session', () => {
 });
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+```js
+// test/summaryLateResult.test.mjs
+// A summary is asked of a model while the meeting goes on, and the answer can
+// arrive after the session has ended and another has begun. These tests hold
+// the answer back by hand and check where it lands.
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
 
-Run: `npx vitest run test/listenServiceFinish.test.mjs`
-Expected: FAIL, `Tests  7 failed | 3 passed (10)`
+const stub = (name, exports) => {
+    const id = require.resolve(name);
+    require.cache[id] = { id, filename: id, loaded: true, exports };
+};
+
+const ANSWER = '**Summary Overview**\n- Tiers launch in March\n\n**Key Topic: Pricing changes**\n- Three tiers replace two.\n\n**Suggested Questions**\n1. When is the rollout?';
+
+let answer;   // settles the model's reply
+const chat = vi.fn(() => new Promise((resolve, reject) => { answer = { resolve, reject }; }));
+const sessionRepository = { touch: vi.fn() };
+const summaryRepository = { saveSummary: vi.fn(), getSummaryBySessionId: vi.fn() };
+
+stub('electron', { BrowserWindow: {} });
+stub('../src/features/common/prompts/promptBuilder.js', { getSystemPrompt: () => 'Analyse: {{CONVERSATION_HISTORY}}' });
+stub('../src/features/common/ai/factory', { createLLM: () => ({ chat }), PROVIDERS: {} });
+stub('../src/features/common/repositories/session', sessionRepository);
+stub('../src/features/listen/summary/repositories', summaryRepository);
+stub('../src/features/common/services/modelStateService', {
+    getCurrentModelInfo: async () => ({ provider: 'openai', model: 'test-model', apiKey: 'k' }),
+});
+
+const SummaryService = require('../src/features/listen/summary/summaryService');
+
+let service;
+
+beforeEach(() => {
+    vi.clearAllMocks();
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    summaryRepository.saveSummary.mockResolvedValue({ changes: 1 });
+    service = new SummaryService();
+    service.setSessionId('a');
+});
+
+afterEach(() => {
+    vi.restoreAllMocks();
+});
+
+/** Starts an analysis for session `a` and waits until the model has been asked. */
+async function startAnalysis() {
+    const pending = service.makeOutlineAndRequests(['me: what about pricing?']);
+    await vi.waitFor(() => expect(chat).toHaveBeenCalledTimes(1));
+    return { pending };
+}
+
+describe('a summary that arrives late', () => {
+    it('is saved to the session it was made for, and stays out of the session that is live now', async () => {
+        const { pending } = await startAnalysis();
+
+        // The meeting ends and the next one begins before the model answers.
+        service.resetConversationHistory();
+        service.setSessionId('b');
+        service.resetConversationHistory();
+        answer.resolve({ content: ANSWER });
+
+        expect(await pending).toBeNull();
+        expect(summaryRepository.saveSummary).toHaveBeenCalledTimes(1);
+        expect(summaryRepository.saveSummary).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'a', text: ANSWER }));
+        expect(service.getCurrentAnalysisData()).toMatchObject({ previousResult: null, history: [] });
+    });
+
+    it('is kept and shown when its session ended and no other began', async () => {
+        const { pending } = await startAnalysis();
+        service.resetConversationHistory();   // what closing a session does
+        answer.resolve({ content: ANSWER });
+
+        const data = await pending;
+        expect(data.topic.header).toContain('Pricing changes');
+        expect(summaryRepository.saveSummary).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'a' }));
+    });
+});
+
+describe('a summary that arrives in time', () => {
+    it('is saved to the live session and kept for the next analysis', async () => {
+        const { pending } = await startAnalysis();
+        answer.resolve({ content: ANSWER });
+
+        const data = await pending;
+        expect(sessionRepository.touch).toHaveBeenCalledWith('a');
+        expect(summaryRepository.saveSummary).toHaveBeenCalledWith(expect.objectContaining({
+            sessionId: 'a', tldr: 'Tiers launch in March', model: 'test-model',
+        }));
+        expect(service.getCurrentAnalysisData().previousResult).toBe(data);
+    });
+
+    it('waits for the save, and survives a database that refuses it', async () => {
+        summaryRepository.saveSummary.mockRejectedValue(new Error('database is closed'));
+        const { pending } = await startAnalysis();
+        answer.resolve({ content: ANSWER });
+
+        expect((await pending).topic.header).toContain('Pricing changes');
+        expect(console.error).toHaveBeenCalledWith('[DB] Failed to save summary:', expect.any(Error));
+    });
+});
+```
+
+- [ ] **Step 2: Run the tests to verify they fail**
+
+Run: `npx vitest run test/listenServiceFinish.test.mjs test/summaryLateResult.test.mjs`
+Expected: FAIL, `Tests  11 failed | 5 passed (16)`: 9 of the 12 tests in `listenServiceFinish` and 2 of the 4 in `summaryLateResult`.
 
 - [ ] **Step 3: Add the requires, the timeout and the pending-saves field**
 
@@ -2939,7 +3075,8 @@ Replace with:
                 const save = this.handleTranscriptionComplete(speaker, text, timing).catch(error => {
                     console.error('[ListenService] Failed to handle a completed turn:', error);
                 });
-                this.turnSaves = Promise.all([this.turnSaves, save]);
+                // Every save so far, as one promise with no value: it stays flat however long the meeting.
+                this.turnSaves = Promise.all([this.turnSaves, save]).then(() => {});
             },
 ```
 
@@ -2971,26 +3108,42 @@ In `src/features/listen/listenService.js`, find:
 
 ```js
     async saveConversationTurn(speaker, transcription) {
+        if (!this.currentSessionId) {
 ```
 
 Replace with:
 
 ```js
     async saveConversationTurn(speaker, transcription, timing = {}) {
+        // Read once: the session can end while the writes below are awaited.
+        const sessionId = this.currentSessionId;
+        if (!sessionId) {
 ```
 
 In `src/features/listen/listenService.js`, find:
 
 ```js
+            await sessionRepository.touch(this.currentSessionId);
+            await sttRepository.addTranscript({
+                sessionId: this.currentSessionId,
+                speaker: speaker,
                 text: transcription.trim(),
+            });
+            console.log(`[DB] Saved transcript for session ${this.currentSessionId}: (${speaker})`);
 ```
 
 Replace with:
 
 ```js
+            await sessionRepository.touch(sessionId);
+            await sttRepository.addTranscript({
+                sessionId,
+                speaker: speaker,
                 text: transcription.trim(),
                 startedAtMs: timing.startedAtMs,
                 endedAtMs: timing.endedAtMs,
+            });
+            console.log(`[DB] Saved transcript for session ${sessionId}: (${speaker})`);
 ```
 
 - [ ] **Step 5: Make `closeSession` wait for turn saves and call `finishSession`**
@@ -3090,16 +3243,100 @@ Replace with:
     getCurrentSessionData() {
 ```
 
-- [ ] **Step 7: Run the tests to verify they pass**
+- [ ] **Step 7: Save a summary to the session it was made for**
 
-Run: `npx vitest run test/listenServiceFinish.test.mjs test/listenServiceCapture.test.mjs`
-Expected: PASS, `Test Files  2 passed (2)`, `Tests  14 passed (14)`
+All five edits are inside `makeOutlineAndRequests`. The first keeps the session id and the previous analysis the request starts with; the others use those two values in place of `this.currentSessionId` and `this.previousAnalysisResult`, wait for the save, and stop when another session is live.
 
-- [ ] **Step 8: Commit**
+In `src/features/listen/summary/summaryService.js`, find:
+
+```js
+        const recentConversation = this.formatConversationForPrompt(conversationTexts, maxTurns);
+```
+
+Replace with:
+
+```js
+        const recentConversation = this.formatConversationForPrompt(conversationTexts, maxTurns);
+        // The session this analysis is for. It can end, and another begin, before the model answers.
+        const sessionId = this.currentSessionId;
+        const previous = this.previousAnalysisResult;
+```
+
+In `src/features/listen/summary/summaryService.js`, find:
+
+```js
+            if (this.currentSessionId) {
+                await sessionRepository.touch(this.currentSessionId);
+            }
+```
+
+Replace with:
+
+```js
+            if (sessionId) {
+                await sessionRepository.touch(sessionId);
+            }
+```
+
+In `src/features/listen/summary/summaryService.js`, find:
+
+```js
+            const structuredData = this.parseResponseText(responseText, this.previousAnalysisResult);
+```
+
+Replace with:
+
+```js
+            const structuredData = this.parseResponseText(responseText, previous);
+```
+
+In `src/features/listen/summary/summaryService.js`, find:
+
+```js
+            if (this.currentSessionId) {
+                try {
+                    summaryRepository.saveSummary({
+                        sessionId: this.currentSessionId,
+```
+
+Replace with:
+
+```js
+            if (sessionId) {
+                try {
+                    await summaryRepository.saveSummary({
+                        sessionId,
+```
+
+In `src/features/listen/summary/summaryService.js`, find:
+
+```js
+                    console.error('[DB] Failed to save summary:', err);
+                }
+            }
+```
+
+Replace with:
+
+```js
+                    console.error('[DB] Failed to save summary:', err);
+                }
+            }
+            // Another session is live by now. This summary is saved above with its own
+            // session, and nothing of it may reach the new one.
+            if (sessionId !== this.currentSessionId) return null;
+```
+
+- [ ] **Step 8: Run the tests to verify they pass**
+
+Run: `npx vitest run test/listenServiceFinish.test.mjs test/summaryLateResult.test.mjs test/listenServiceCapture.test.mjs`
+Expected: PASS, `Test Files  3 passed (3)`, `Tests  20 passed (20)`
+
+- [ ] **Step 9: Commit**
 
 ```bash
-git add src/features/listen/listenService.js test/listenServiceFinish.test.mjs
-git commit -m "Listen: when a session closes, save pending turns, title it from the summary topic and auto-export it" -m "The export is awaited for at most 3 seconds, so Stop and quit cannot hang on a slow folder, and a quit cannot beat the write." -m "Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>"
+git add src/features/listen/listenService.js src/features/listen/summary/summaryService.js test/listenServiceFinish.test.mjs test/summaryLateResult.test.mjs
+git commit -m "Listen: when a session closes, save pending turns, title it from the summary topic and auto-export it" -m "The export is awaited for at most 3 seconds, so Stop and quit cannot hang on a slow folder, and a quit cannot beat the write. A summary that arrives late is saved to the session it was made for." -m "Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>"
 ```
 
 ---
@@ -4232,7 +4469,7 @@ git commit -m "Preferences: an Export section for the folder, auto-export and th
 - [ ] **Step 1: Run the full suite**
 
 Run: `npx vitest run`
-Expected: every file passes, with 11 more files and 152 more tests than the baseline from Task 0 (`Test Files  41 passed (41)`, `Tests  411 passed (411)` on 2026-12-20).
+Expected: every file passes, with 12 more files and 158 more tests than the baseline from Task 0 (`Test Files  42 passed (42)`, `Tests  417 passed (417)` on 2026-12-20).
 
 - [ ] **Step 2: Build the renderer**
 
@@ -4308,6 +4545,6 @@ git commit -m "Spec: Markdown export as built" -m "Co-Authored-By: Claude Fable 
 | 4 | Copy puts the document on the clipboard and the palette says so | `exportService.test.mjs`, `shortcutsRunAction.test.mjs`, `paletteFeedback.test.mjs` | item 4 |
 | 5 | Export twice leaves one file; an edited file is kept | `exportFiles.test.mjs` | item 5 |
 | 6 | New rows have `started_at_ms <= ended_at_ms` | `turnClock.test.mjs`, `sttTurnTiming.test.mjs`, `exportRepositories.test.mjs`, Task 3 Step 9 | item 3 |
-| 7 | A session with a summary gets a real title | `listenServiceFinish.test.mjs` | item 3 |
+| 7 | A session with a summary gets a real title | `listenServiceFinish.test.mjs`, `summaryLateResult.test.mjs` (the summary is its own) | item 3 |
 | 8 | `npm test` passes, shortcut tests unchanged | Task 8 Step 5, Task 13 Step 1 | |
 | 9 | A sentence finished just before Stop is saved and exported | `sttTurnTiming.test.mjs`, `listenServiceFinish.test.mjs` | item 3 |

@@ -100,11 +100,20 @@ provider's latency. The export labels nothing as exact.
 ### `listenService.js`
 
 - `handleTranscriptionComplete(speaker, text, timing)` and `saveConversationTurn(speaker, text, timing)` pass `timing` through to `sttRepository.addTranscript`.
-- The `onTranscriptionComplete` callback keeps a promise, `turnSaves`, that settles once every completed turn so far has been saved.
+- `saveConversationTurn` reads the session id once, before its first write. A turn whose save is still running when the session ends is stored with the session it was said in.
+- The `onTranscriptionComplete` callback keeps a promise, `turnSaves`, that settles, with no value, once every completed turn so far has been saved.
 - `closeSession()` awaits `turnSaves` right after `sttService.closeSessions()`, which is what gets the flushed turn into the database while the session id is still set. It keeps the session id in a local, ends the session, resets its state, and then calls `await this.finishSession(id)`.
 - New `finishSession(id)`. Never throws. In order:
   1. Title: if `isPlaceholderTitle(session.title)` (empty, or matching `/^Session @ /`), read the summary row and set the title to `topicFromSummaryText(summary.text)` when that is non-empty.
   2. `await exportService.autoExport(id)` raced against a 3 s timer.
+
+### `summary/summaryService.js`
+
+The title and the exported summary come from the session's summary row, so the row must belong to the right meeting.
+
+- `makeOutlineAndRequests` keeps the session id and the previous analysis it started with. The model's answer is saved to that session, whichever session is live when it arrives, and the save is awaited, so a refused save is logged instead of lost.
+- If another session is live by then, the answer goes no further: it is not kept as context for the next analysis and not sent to the listen window.
+- An answer that arrives after its session ended, with no other begun, is handled as before.
 
 ### `stt/repositories/sqlite.repository.js`
 
@@ -371,7 +380,7 @@ the user is in preferences, not at the end of a call.
 
 - **Providers without partial results.** The turn start is stamped at the first result the provider sends. For a provider that sends only finals, the start trails the speech by the length of the first chunk. Measure each configured provider in the manual check below before trusting offsets for playback later.
 - **First write into a protected folder.** macOS may ask for permission the first time the app writes into Documents, Desktop or iCloud Drive. `probeFolder` is meant to move that prompt into preferences; confirm it does on a clean user account.
-- **Summary still in flight at Stop.** `summaryService` keeps its session id after close, so an analysis that returns late updates the summary row after the file is written. The turn flushed at close can itself start one, when it is a fifth turn. Running "Export session to folder" again refreshes the file in place. This spec does not wait for it.
+- **Summary still in flight at Stop.** The title and the automatic export use the summary stored when the session closes. An analysis the model answers later is saved to its own session, never to the next one, but the file already written lacks it and a placeholder title stays. The turn flushed at close can itself start one, when it is a fifth turn. Running "Export session to folder" again, while that session is still the latest, refreshes the file in place. This spec does not wait for the answer, because that would add the model's latency to Stop and to quit.
 - **Sync clients that change mtime.** If a sync client rewrites a file's modified time, the next export treats the file as edited and writes ` (2)`. That errs toward keeping the user's file; check it against the real vault in the manual check.
 
 ## Changes to existing code
@@ -380,7 +389,8 @@ the user is in preferences, not at the end of a call.
 |---|---|
 | `src/features/listen/stt/turnClock.js` | new |
 | `src/features/listen/stt/sttService.js` | `turnClock` field, `publishSttUpdate`, provider-handler call sites, timing passed from both flush methods, flush at close, an empty final takes back its partial |
-| `src/features/listen/listenService.js` | timing passed through; `closeSession` waits for turn saves and calls new `finishSession` |
+| `src/features/listen/listenService.js` | timing passed through; a turn is saved to the session it was said in; `closeSession` waits for turn saves and calls new `finishSession` |
+| `src/features/listen/summary/summaryService.js` | a summary is saved to the session its analysis started for and the save is awaited; an answer for a session that is no longer live goes no further |
 | `src/features/listen/stt/repositories/sqlite.repository.js` | `addTranscript` writes four time columns; read order |
 | `src/features/common/config/schema.js` | two columns on `transcripts` |
 | `src/features/common/repositories/session/sqlite.repository.js`, `index.js` | `getLatestListen` |
@@ -418,7 +428,8 @@ All under `test/`, vitest, same `createRequire` style as the existing files.
 | `paletteFeedback.test.mjs`, `exportCopy.test.mjs` | the palette line and the "Last export" line for success, failure and missing data |
 | `exportService.test.mjs` (stubbed `electron` and repositories) | no listen session returns the "no session" message; an empty session returns the "empty" message; no folder returns the "choose a folder" message; `autoExport` is a no-op when the setting is off; a write failure is recorded in `exportLastResult` and does not throw; a denied folder, a read-only folder, a full disk, a disk error, a folder that does not answer and a busy folder are each put into words; a system error's path is never shown; other failures are cut to one short line; a clipboard that refuses is reported; a failure before any write is not recorded; the file is reported even when the result cannot be saved; an older export that ends late does not replace a newer result |
 | `exportSettings.test.mjs` (in-memory store, stubbed dialog) | defaults; one key saved at a time; other keys ignored; a writable folder is saved, a cancelled picker saves nothing, an unwritable folder is reported and the old one kept |
-| `listenServiceFinish.test.mjs` | a turn is saved with the times the STT service reports; closing ends the session, titles it, then exports it; it waits for every turn still being saved; an existing title is kept; `closeSession` still resolves when titling and the export fail, and when the export hangs past 3 s |
+| `summaryLateResult.test.mjs` (stubbed model and repositories) | a summary that arrives after the next session began is saved to its own session and leaves the new session's analysis state alone; one that arrives after its session ended, with no other begun, is kept; a summary in time is saved to the live session; the save is awaited and a refused save is logged |
+| `listenServiceFinish.test.mjs` | a turn is saved with the times the STT service reports; a turn whose save outlasts its session is stored with that session; the turn flushed while the STT service closes is saved before the session ends; closing ends the session, titles it, then exports it; it waits for every turn still being saved; an existing title is kept; `closeSession` still resolves when titling and the export fail, and when the export hangs past 3 s |
 
 Manual check, once, in the dev build: run a listen session with a speaker on
 each side, press Stop, and confirm the file in the export folder opens in a
