@@ -10,7 +10,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-20-markdown-export-design.md`. Read it first.
 
-**Rehearsed:** On 2026-12-20 every task below was run in order on a copy of the working tree. Each test failed as stated before its change and passed after it; the full suite then passed (42 files, 485 tests) and the renderer built. The "Expected" lines are from that run. If you see something else, the tree has changed since: read before you continue.
+**Rehearsed:** On 2026-12-20 every task below was run in order on a copy of the working tree. Each test failed as stated before its change and passed after it; the full suite then passed (42 files, 489 tests) and the renderer built. The "Expected" lines are from that run. If you see something else, the tree has changed since: read before you continue.
 
 **Conventions for this repo:**
 - Tests are `test/*.test.mjs`, run with `npx vitest run <file>`. They load CommonJS modules with `createRequire` and replace a module by seeding `require.cache` before requiring the module under test (the pattern is in `test/listenServiceCapture.test.mjs`). Vitest runs each file in its own process, so a seeded cache never leaks. Real `electron` and real `better-sqlite3` cannot load under vitest (`better-sqlite3` here is built for Electron's ABI), so tests stub both.
@@ -1669,6 +1669,9 @@ describe('a meeting that began after its session was opened', () => {
         // The second in which listening began counts as the meeting.
         const sameSecond = { ...parts, aiMessages: [{ role: 'user', content: 'same second', sent_at: listenSecond }] };
         expect(renderSessionMarkdown(sameSecond, OPTIONS)).toContain('**[00:00] same second**');
+        // A question with no time cannot be judged, so it stays.
+        const untimed = { ...parts, aiMessages: [{ role: 'user', content: 'no time stored' }] };
+        expect(renderSessionMarkdown(untimed, OPTIONS)).toContain('**[00:00] no time stored**');
     });
 
     it('knows when a document would hold nothing but its title', () => {
@@ -1976,7 +1979,8 @@ function askSection(aiMessages, startMs) {
     }
     // A question from before listening began belongs to the chat before the meeting, and so does
     // its answer. `sent_at` is in whole seconds, so the second in which listening began counts as after.
-    const inMeeting = pairs.filter(pair => pair.atMs >= Math.floor(startMs / 1000) * 1000);
+    // A question with no time stays: there is nothing to judge it by.
+    const inMeeting = pairs.filter(pair => !pair.atMs || pair.atMs >= Math.floor(startMs / 1000) * 1000);
     if (!inMeeting.length) return null;
     const blocks = inMeeting.map(pair => {
         const answer = String(pair.answer || '').trim() || '(no answer recorded)';
@@ -2385,6 +2389,32 @@ describe('a session whose title changed', () => {
         expect(names()).toEqual([NAME]);
     });
 
+    it('keeps the file when the new name differs only in its capitals', async () => {
+        const first = await writeExport(dir, NAME, doc('s1'), 's1');
+        const second = await writeExport(dir, NAME.replace('Pricing changes', 'Pricing Changes'), doc('s1', 'more'), 's1', first.path);
+        // One file either way. Where case is ignored (a Mac's default) the two names are one file, replaced in
+        // place; removing "the earlier one" there would remove the export. Where it is not, the earlier one goes.
+        expect(names()).toHaveLength(1);
+        expect(fs.readFileSync(second.path, 'utf8')).toBe(doc('s1', 'more'));
+    });
+
+    it('never removes a second name of the file it is replacing', async () => {
+        // A hard link gives one file two names on any volume, as ignoring case does on some.
+        const first = await writeExport(dir, NAME, doc('s1'), 's1');
+        fs.linkSync(first.path, path.join(dir, LATER));
+        const second = await writeExport(dir, LATER, doc('s1', 'more'), 's1', first.path);
+        expect(names()).toEqual([NAME, LATER]);
+        expect(fs.readFileSync(second.path, 'utf8')).toBe(doc('s1', 'more'));
+    });
+
+    it('removes the earlier file also when the new name already holds an older export of this session', async () => {
+        await writeExport(dir, LATER, doc('s1', 'from an earlier run'), 's1');
+        const first = await writeExport(dir, NAME, doc('s1'), 's1');
+        const second = await writeExport(dir, LATER, doc('s1', 'more'), 's1', first.path);
+        expect(names()).toEqual([LATER]);
+        expect(fs.readFileSync(second.path, 'utf8')).toBe(doc('s1', 'more'));
+    });
+
     it('replaces in place when the name has not changed', async () => {
         const first = await writeExport(dir, NAME, doc('s1'), 's1');
         const again = await writeExport(dir, NAME, doc('s1', 'more'), 's1', first.path);
@@ -2603,15 +2633,33 @@ async function stampExportTime(file, markdown) {
 const isPlainName = name => Boolean(name) && name === path.basename(name) && name !== '.' && name !== '..';
 
 /**
+ * True when both paths exist and name one file. Comparing the two as text is
+ * not enough: a volume that ignores case (the default on a Mac) gives a file
+ * as many spellings as its name has letters.
+ */
+async function isSameFile(a, b) {
+    const look = file => fs.lstat(file, { bigint: true }).catch(error => {
+        if (error.code === 'ENOENT') return null;
+        throw error;
+    });
+    const [first, second] = await Promise.all([look(a), look(b)]);
+    return Boolean(first && second) && first.dev === second.dev && first.ino === second.ino;
+}
+
+/**
  * True when `previous` is this session's export under an earlier name: a file
- * in `dir` other than `target`, ours and untouched. Anything else, or a file
- * that cannot be looked at, is left alone.
+ * in `dir`, ours and untouched, that is not the file `target` names. When the
+ * two are one file (the name is unchanged, or changed only in its capitals on
+ * a volume that ignores case), that file is about to be replaced in place and
+ * must not be removed afterwards. Anything else, or a file that cannot be
+ * looked at, is left alone.
  */
 async function isSuperseded(previous, target, dir, sessionId) {
     try {
-        if (!previous || previous === target || path.resolve(path.dirname(previous)) !== path.resolve(dir)) return false;
+        if (!previous || path.resolve(path.dirname(previous)) !== path.resolve(dir)) return false;
         const entry = await entryAt(previous);
-        return Boolean(entry && entry.isFile()) && await isOursAndUntouched(previous, sessionId);
+        if (!entry || !entry.isFile() || await isSameFile(previous, target)) return false;
+        return await isOursAndUntouched(previous, sessionId);
     } catch {
         return false;
     }
@@ -2727,7 +2775,7 @@ module.exports = { pickTargetPath, writeExport, probeFolder, within, failureText
 - [ ] **Step 4: Run the test to verify it passes**
 
 Run: `npx vitest run test/exportFiles.test.mjs`
-Expected: PASS, `Tests  35 passed (35)`
+Expected: PASS, `Tests  38 passed (38)`
 
 - [ ] **Step 5: Commit**
 
@@ -3024,6 +3072,15 @@ describe('one file for a session', () => {
         titled('Rollout timeline');
         const third = await exportService.exportCurrentSession('s1');
         expect(exported()).toEqual([path.basename(third.path)]);
+    });
+
+    it('keeps the file when the title changed only in its capitals', async () => {
+        titled('Pricing Changes');
+        await exportService.exportCurrentSession('s1');
+        titled('Pricing changes');
+        const second = await exportService.autoExport('s1');
+        expect(exported()).toHaveLength(1);
+        expect(fs.readFileSync(second.path, 'utf8')).toContain('# Pricing changes\n');
     });
 
     it('keeps the earlier file when the user has changed it since', async () => {
@@ -3361,7 +3418,7 @@ module.exports = { resolveSessionId, loadParts, copyCurrentSession, exportCurren
 - [ ] **Step 4: Run the test to verify it passes**
 
 Run: `npx vitest run test/exportService.test.mjs`
-Expected: PASS, `Tests  43 passed (43)`
+Expected: PASS, `Tests  44 passed (44)`
 
 - [ ] **Step 5: Commit**
 
@@ -5668,7 +5725,7 @@ git commit -m "Preferences: an Export section for the folder, auto-export and th
 - [ ] **Step 1: Run the full suite**
 
 Run: `npx vitest run`
-Expected: every file passes, with 12 more files and 226 more tests than the baseline from Task 0 (`Test Files  42 passed (42)`, `Tests  485 passed (485)` on 2026-12-21).
+Expected: every file passes, with 12 more files and 230 more tests than the baseline from Task 0 (`Test Files  42 passed (42)`, `Tests  489 passed (489)` on 2026-12-21).
 
 - [ ] **Step 2: Build the renderer**
 
