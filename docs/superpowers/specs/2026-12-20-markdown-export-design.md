@@ -162,8 +162,9 @@ value.
 
 `topicFromSummaryText` returns `''` for a topic that is one bracketed
 placeholder, such as `[Topic Name]`: that is the example in the analysis
-prompt, and a small model can copy it. A long topic is cut the way a file-name
-title is, because it becomes the session's title.
+prompt, and a small model can copy it. A topic that merely begins and ends
+with a bracket, such as `[Q3] Planning [draft]`, is kept. A long topic is cut
+the way a file-name title is, because it becomes the session's title.
 
 **Document.** Sections appear in this order and an empty section is left out
 with its heading.
@@ -209,7 +210,7 @@ _Rolling summary, weighted to the end of the call._
 Rules:
 
 - Front matter values are written with `JSON.stringify`, which is valid YAML for strings and numbers, so a title containing `:` or `"` cannot break the block.
-- `date` is the session start in local time with its offset. `duration_minutes` is `max(1, round((lastActivity - start) / 60000))`, where `lastActivity` is the latest turn end (or turn start, for rows without `ended_at_ms`) or Ask message. It does not use `sessions.ended_at`, which is set at the next launch for a session that died with the app.
+- `date` is the session start in local time with its offset. `duration_minutes` is `max(1, round((lastActivity - start) / 60000))`, where `lastActivity` is the latest turn end (or turn start, for rows without `ended_at_ms`) or Ask message that is in the document (D12). It does not use `sessions.ended_at`, which is set at the next launch for a session that died with the app.
 - Live summary: one bullet per line of `summaries.tldr`, in stored order. A line that starts like a heading, quote, list item or rule gets a backslash in front of that marker, so it stays text inside its bullet; the same goes for `bullet_json` entries and follow-ups. Bold at the start of a line is left alone. Then the topic as a `###` heading with `bullet_json` under it; the heading is `### Current topic` when the summary text names no topic. The italic line is always present when the section is.
 - Suggested follow-ups: entries of `action_json` that start with `❓`, with the prefix removed. The two fixed prompts are dropped.
 - Ask: rows in `sent_at` order. Each `user` row is paired with the next `assistant` row. The answer is quoted with `> ` on every line so headings inside an answer cannot change the outline. A question with no answer gets `> (no answer recorded)`. The question is printed in bold, so a `*`, a `\` and an underscore at the edge of a word are escaped; otherwise they would end the bold early or start emphasis. A code span in the question is left as it was typed, and so is an underscore inside a word (`snake_case`). A pair whose question was sent before the second in which listening began is left out, with its answer (D12); a question with no time stored is kept. The repository returns rows by `sent_at, rowid`: `sent_at` is in whole seconds, and a question and a quick answer can share one.
@@ -237,7 +238,7 @@ affix inside the 255 bytes most volumes allow for a file name.
 
 ```js
 pickTargetPath(dir, fileName, sessionId) -> Promise<string>
-writeExport(dir, fileName, markdown, sessionId, previousPath?) -> Promise<{ path }>
+writeExport(dir, fileName, markdown, sessionId) -> Promise<{ path }>
 probeFolder(dir) -> Promise<void>   // writes and removes a temp file; rejects if it cannot
 within(ms, work) -> Promise<T>      // `work`'s outcome, or a rejection with code ETIMEDOUT after `ms`
 failureText(error) -> string        // a failure as a few words, by the code on the error
@@ -251,17 +252,25 @@ with `within`: the manual export for 5 s, the automatic one for 10 s, the folder
 and for the preferences page. It never returns a system error's own message,
 which holds the full path of the user's folder.
 
-`previousPath` is the file this session's last export wrote (D13). Once the
-new file is in place, `writeExport` removes that file when it is in the same
-folder, is not the file just written, and is still ours and untouched: the
-test that allows a file to be replaced in place. A file the user edited
-stays, and so does anything that cannot be read.
+The module remembers, for as long as the app runs, the file each session's
+last export wrote (D13). It reads and sets that inside the folder's turn, so
+two exports of one session that are queued together still end as one file.
+Once the new file is in place, `writeExport` removes the remembered file when
+it is in the same folder, is not the file just written, and is still ours and
+untouched: the test that allows a file to be replaced in place. The test is
+made before the write and again just before the removal, because a write
+takes as long as the volume likes and the user may save the earlier file
+meanwhile. A file the user edited stays, and so does anything that cannot be
+read.
 
 "Not the file just written" is decided by the file, not by its name. A Mac's
 volumes ignore case by default, so a title that changes only in its capitals
 names the same file a second way: it is replaced in place, and removing "the
 earlier one" would remove the export. Two paths are one file when their
-device and inode numbers match.
+device and inode numbers match. Two names that differ only in their capitals
+are also taken for one file, whatever the numbers say: some network shares
+make up a file's number from its name, and a wrong guess this way leaves a
+file behind where the other way would remove the export.
 
 `writeExport` and `probeFolder` take turns per folder: work on a folder starts
 when earlier work on it has ended. Without that, two exports at once (the
@@ -315,10 +324,8 @@ throws: the two palette functions turn a failure into a `message`.
 `exportService` does not import `listenService`, because `listenService`
 imports it for `finishSession`. The caller passes the live session id.
 
-It remembers, for as long as the app runs, the path each session's last
-export wrote, and hands it to `writeExport` as `previousPath` (D13). The
-memory is gone after a restart: an export then leaves the earlier file where
-it is.
+`writeExport` keeps a session to one file (D13). What it remembers is gone
+after a restart: an export then leaves the earlier file where it is.
 
 Messages returned to the palette:
 
@@ -349,10 +356,15 @@ cannot be saved, the export still reports the file it wrote. When an older
 export ends late (its volume hung) after a newer one has started writing, the
 older one does not record. It never throws.
 
-An automatic export that gets no answer from the folder within 10 s records
-"the folder is not answering", so the preferences page does not go on showing
-the last success. The write is not cancelled. If the folder answers after all
-and no newer export has started, the success replaces that record.
+An automatic export records "the export did not finish" before it starts
+writing, and replaces that with how the write ended. If the app quits while
+the folder is not answering, that first record is what the preferences page
+shows at the next launch, and not the last success. With no answer from the
+folder within 10 s the record becomes "the folder is not answering". The
+write is not cancelled. If the folder answers after all and no newer export
+has started, the success replaces that record. Nothing is recorded about a
+folder that is no longer the export folder: choosing a folder clears the
+line, and a late result must not bring it back.
 
 ### Palette
 
@@ -416,17 +428,18 @@ the user is in preferences, not at the end of a call.
 | The transcript is all the session holds, and it is switched off | Palette shows "Nothing to export: the transcript is switched off in Preferences". Auto-export skips it without recording a failure. |
 | Listening starts in a session an Ask opened earlier | The document is dated, named and timed from the start of listening. The earlier questions are not in it. |
 | The title changed between two exports of one session | The new file is written under the new name and the earlier one is removed. Both stay when the user changed the earlier one, or when the app was restarted in between. |
+| The earlier file is saved by the user while the new one is being written | It stays. It is looked at again just before it would be removed. |
 | The title changed only in its capitals | On a volume that ignores case the file is replaced in place and keeps the capitals it had; nothing is removed. On one that does not, it is a new name like any other. |
 | No export folder chosen | "Export session to folder" shows "Choose an export folder in Preferences first". Copy still works. |
 | Export folder deleted or disk unmounted | `folder_missing`: shown in the palette for the manual command, recorded in `exportLastResult` for auto-export. The session still closes. |
 | Target file exists and belongs to another note | Next free ` (n)` name. |
 | Target file is ours but was edited | Left alone; next free ` (n)` name. |
 | Write fails midway | Temp file removed, target untouched, failure reported. |
-| Two exports into one folder at once | They run one after the other. The same session ends as one file with the later text; two sessions that share a name get a file each. |
+| Two exports into one folder at once | They run one after the other. The same session ends as one file with the later text, also when its title changed between the two; two sessions that share a name get a file each. |
 | Export folder has stopped answering (sleeping network share, iCloud file not downloaded) | The export in flight waits on the volume. Later exports and folder probes for that folder fail after 2 s with "the folder is still busy" and touch no file. A slow but working folder gives the same message to an export that waited 2 s behind another. Other folders, and the rest of the app, carry on. |
 | Export folder may not be opened or written (macOS privacy permission, read-only volume, full disk) | Reported in words: "no permission to write to the folder", "the folder is read-only", "the disk is full". |
-| Auto-export takes longer than 3 s | `finishSession` stops waiting; the session close and the quit continue. |
-| Auto-export gets no answer from the folder within 10 s | `exportLastResult` records "the folder is not answering". The write is not cancelled: if the volume comes back, the file is written and the record becomes that success. |
+| Auto-export takes longer than 3 s | `finishSession` stops waiting; the session close and the quit continue. If the app quits before the write has ended, `exportLastResult` reads "the export did not finish" at the next launch. |
+| Auto-export gets no answer from the folder within 10 s | `exportLastResult` records "the folder is not answering". The write is not cancelled: if the volume comes back, the file is written and the record becomes that success, unless a newer export has started or another folder has been chosen since. |
 | "Export session to folder" gets no answer from the folder within 5 s | The palette shows "Export failed: the folder is not answering". The write is not cancelled: if the volume comes back, the file is written. |
 | Stop pressed within 2 s of the last words | The pending turn is flushed and saved before the session ends, so it is in the transcript and in the export. |
 | Summary row missing (short call) | Summary sections are left out; title falls back to `Meeting HH.mm`. |
@@ -480,11 +493,11 @@ All under `test/`, vitest, same `createRequire` style as the existing files.
 | `exportRepositories.test.mjs` (recording fake database) | the two columns on `transcripts` and the one on `sessions` are in the schema; `getOrCreateActive` records the listen start for a new listen session and for a promoted Ask session, only where none is recorded, and never for an Ask; `addTranscript` stores milliseconds and whole seconds, falls back to the insert time, and never stores an end before the start; turns are read by turn start; `getLatestListen` asks for the newest listen session of the current user; Ask messages are read by `sent_at, rowid`. The same SQL is run once against a real in-memory SQLite, by hand, with Electron as Node. |
 | `sessionMarkdown.test.mjs` | full fixture (3 turns, 1 Ask pair, summary row) matches an exact expected string; each empty section is omitted with its heading; `includeTranscript: false` drops the transcript; turns order by `started_at_ms` and fall back to `start_at`; offsets switch to `h:mm:ss` at one hour and clamp at zero; a title with `:` and `"` round-trips through `readExportHeader`; the two fixed prompts never appear under follow-ups; an unanswered question renders the placeholder; an answer containing `## x` stays inside the quote; a summary line or follow-up that starts like a heading, quote, list or rule stays inside its bullet; a question with `*` or a trailing `\` stays bold; time zones that are not whole hours; 200,000 turns do not overflow the stack; a header saved with CRLF is read A meeting is dated, named and timed from the listen start when there is one; a question from before it is left out with its answer, and one from the same second is kept; `hasExportContent` is false for a document that would hold only its title; a code span in a question is left as typed, and underscores are escaped only at the edge of a word; the prompt's own `[Topic Name]` is no topic, and a long topic is cut. |
 | `sessionMarkdown.test.mjs` (names) | placeholder title falls back to topic, then to `Meeting HH.mm`; every forbidden character becomes a space; 80-character cut lands on a word boundary and never inside a character; the title stays within 200 bytes; zero-width and bidirectional override characters are dropped; empty input returns `Meeting` |
-| `exportFiles.test.mjs` (temp dir) | new file is written and no `.tmp` file remains; a foreign file with the same name yields ` (2)`; our own untouched file is overwritten in place; our own edited file is kept and ` (2)` is written; a missing folder throws `folder_missing` and creates nothing; a write that fails midway leaves neither a temp file nor a target; our own export is still recognised when its front matter runs past 2 KB; an export's modified time is its export time; a modified time 2000 ms away from it counts as untouched and 2001 ms as edited, both ways; a link is stepped past and left in place; two exports at once of one session end as one whole file, and of two sessions as a whole file each; the folder is usable after a failed export; after a call that never returns, the next export and probe fail with `folder_busy` after 2 s without touching the folder, and another folder still works; an error other than "not found" does not make a name free; a half-written temp file is removed; a denied folder is not reported as missing; a name that holds a folder is refused; `within` hands on the work's outcome and leaves no timer, stops waiting when the time is up and drops a failure that comes later; `failureText` puts codes into words and never shows a system error's own message With a previous path: the earlier file goes once the new one is written; it stays when the user changed it, when it is another session's, when it is not an export, when it is in another folder, and when the new file cannot be written; the same name is replaced in place; a name that differs only in its capitals leaves one file, and a second name of the file being replaced (a hard link) is never removed. |
+| `exportFiles.test.mjs` (temp dir) | new file is written and no `.tmp` file remains; a foreign file with the same name yields ` (2)`; our own untouched file is overwritten in place; our own edited file is kept and ` (2)` is written; a missing folder throws `folder_missing` and creates nothing; a write that fails midway leaves neither a temp file nor a target; our own export is still recognised when its front matter runs past 2 KB; an export's modified time is its export time; a modified time 2000 ms away from it counts as untouched and 2001 ms as edited, both ways; a link is stepped past and left in place; two exports at once of one session end as one whole file, and of two sessions as a whole file each; the folder is usable after a failed export; after a call that never returns, the next export and probe fail with `folder_busy` after 2 s without touching the folder, and another folder still works; an error other than "not found" does not make a name free; a half-written temp file is removed; a denied folder is not reported as missing; a name that holds a folder is refused; `within` hands on the work's outcome and leaves no timer, stops waiting when the time is up and drops a failure that comes later; `failureText` puts codes into words and never shows a system error's own message After a title change: the earlier file goes once the new one is written, each session's by itself and also for two exports queued at once; it stays when the user changed it before or during the write, when it is another session's, not an export, a link, in another folder, unreadable or not removable, and when the new file cannot be written; the same name is replaced in place; a name that differs only in its capitals leaves one file whatever file numbers the volume reports, and a second name of the file being replaced (a hard link) is never removed. |
 | `shortcutActions.test.mjs` | palette commands appear in `paletteItems` after every action, with an empty accelerator even when a keybind is stored under their id; they are absent from `defaultKeybinds` and `shortcutRows`; ids are unique across both lists |
 | `shortcutsRunAction.test.mjs` | each command calls the export service with the live session id (or `null`) and `runAction` returns its result; a handler that returns nothing, or something that is not a result, still yields `{ success: true }`; a failure that an action reports is handed back; an unknown id and a throwing handler yield `{ success: false, error }`; a command has no action handler, and a keybind stored under its id is not registered as a global shortcut |
 | `paletteFeedback.test.mjs`, `exportCopy.test.mjs` | the palette line and the "Last export" line for success, failure and missing data (no path, no time, a path on a failure); the time alone for today, with the day for another day, with the year for another year; the auto-export row off and locked with no folder whatever is stored, following the stored switch with one, showing the last export only while on; the palette is free again after a close even if the command never answers, and an answer that arrives after a close or after a newer command is dropped; Escape closes the result line at once, another key only after 250 ms, a held key never; a stored keybind is drawn on an action and never on a command |
-| `exportService.test.mjs` (stubbed `electron` and repositories) | no listen session returns the "no session" message; an empty session returns the "empty" message; no folder returns the "choose a folder" message; `autoExport` is a no-op when the setting is off; a write failure is recorded in `exportLastResult` and does not throw; a denied folder, a read-only folder, a full disk, a disk error, a folder that does not answer and a busy folder are each put into words; a system error's path is never shown; other failures are cut to one short line; a clipboard that refuses is reported; a failure before any write is not recorded; the file is reported even when the result cannot be saved; an older export that ends late does not replace a newer result; a manual export stops waiting after 5 s and says the folder is not answering, and a failure that arrives after that is dropped With a second, later session in the fixture: the live session is copied and exported, not the latest; the latest when none is live; the closed session is auto-exported. The date and the file name use the machine's zone offset at the meeting's start. A title that changes between a manual and an automatic export leaves one file, also when only its capitals changed; an edited earlier file and another session's file stay. Auto-export honours the transcript switch, skips a session whose transcript is all there is and is off, and records "the folder is not answering" after 10 s, then the file if it arrives. |
+| `exportService.test.mjs` (stubbed `electron` and repositories) | no listen session returns the "no session" message; an empty session returns the "empty" message; no folder returns the "choose a folder" message; `autoExport` is a no-op when the setting is off; a write failure is recorded in `exportLastResult` and does not throw; a denied folder, a read-only folder, a full disk, a disk error, a folder that does not answer and a busy folder are each put into words; a system error's path is never shown; other failures are cut to one short line; a clipboard that refuses is reported; a failure before any write is not recorded; the file is reported even when the result cannot be saved; an older export that ends late does not replace a newer result; a manual export stops waiting after 5 s and says the folder is not answering, and a failure that arrives after that is dropped With a second, later session in the fixture: the live session is copied and exported, not the latest; the latest when none is live; the closed session is auto-exported. The date and the file name use the machine's zone offset at the meeting's start. A title that changes between a manual and an automatic export leaves one file, also when only its capitals changed; an edited earlier file and another session's file stay. Auto-export honours the transcript switch, skips a session whose transcript is all there is and is off, and records "the export did not finish" as it begins, "the folder is not answering" after 10 s, then the file if it arrives. A late success does not replace the result of an export that started after it, and nothing is recorded about a folder that is no longer the export folder. |
 | `exportSettings.test.mjs` (in-memory store, stubbed dialog, real temporary folders) | defaults; one switch saved at a time; other keys ignored, the folder too; nothing saved for an empty or non-object patch; a failed save is reported; every stored value is given its type; a writable folder is saved; a cancelled picker saves nothing; a folder that can be opened but not written to (read-only) is reported with the reason and the old one kept; a missing folder says so; the probe is given up after 30 s; a folder that cannot be saved is reported; the last export's outcome is cleared when a folder is chosen and kept when the choice is cancelled or fails; the picker opens at the folder in use and is attached to the window that asked unless it is gone The first folder chosen leaves auto-export off whatever was stored. |
 | `summaryLateResult.test.mjs` (stubbed model and repositories) | a summary that arrives after the next session began is saved to its own session and leaves the new session's analysis state alone; one that arrives after its session ended, with no other begun, is kept; a summary in time is saved to the live session; the save is awaited and a refused save is logged |
 | `listenServiceFinish.test.mjs` | a turn is saved with the times the STT service reports; a turn whose save outlasts its session is stored with that session; the turn flushed while the STT service closes is saved before the session ends; closing ends the session, titles it, then exports it; it waits for every turn still being saved; an existing title is kept; `closeSession` still resolves when titling and the export fail, and when the export hangs past 3 s |

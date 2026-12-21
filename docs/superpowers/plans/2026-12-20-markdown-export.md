@@ -10,7 +10,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-20-markdown-export-design.md`. Read it first.
 
-**Rehearsed:** On 2026-12-20 every task below was run in order on a copy of the working tree. Each test failed as stated before its change and passed after it; the full suite then passed (42 files, 489 tests) and the renderer built. The "Expected" lines are from that run. If you see something else, the tree has changed since: read before you continue.
+**Rehearsed:** On 2026-12-20 every task below was run in order on a copy of the working tree. Each test failed as stated before its change and passed after it; the full suite then passed (42 files, 499 tests) and the renderer built. The "Expected" lines are from that run. If you see something else, the tree has changed since: read before you continue.
 
 **Conventions for this repo:**
 - Tests are `test/*.test.mjs`, run with `npx vitest run <file>`. They load CommonJS modules with `createRequire` and replace a module by seeding `require.cache` before requiring the module under test (the pattern is in `test/listenServiceCapture.test.mjs`). Vitest runs each file in its own process, so a seeded cache never leaks. Real `electron` and real `better-sqlite3` cannot load under vitest (`better-sqlite3` here is built for Electron's ABI), so tests stub both.
@@ -32,8 +32,8 @@ Created:
 |---|---|
 | `src/features/listen/stt/turnClock.js` | When each speaker's current turn started and when it last produced text. Pure. |
 | `src/features/export/sessionMarkdown.js` | Stored rows to a Markdown document, a display title and a file name; reads the front matter of a file it wrote. Pure: no Electron, no filesystem, no clock of its own. |
-| `src/features/export/exportFiles.js` | Chooses the target path, writes atomically, probes a folder, one piece of work per folder at a time. Node's `fs`, `path` and `crypto` only. |
-| `src/features/export/exportService.js` | Loads a session's rows, renders them, and copies, writes or auto-exports the result. A manual export waits at most 5 seconds for the folder; an automatic one records a failure after 10. Keeps a session to one file when its title changes between two exports. Records the last automatic export. |
+| `src/features/export/exportFiles.js` | Chooses the target path, writes atomically, probes a folder, one piece of work per folder at a time. Keeps a session to one file when its title changes between two exports. Node's `fs`, `path` and `crypto` only. |
+| `src/features/export/exportService.js` | Loads a session's rows, renders them, and copies, writes or auto-exports the result. A manual export waits at most 5 seconds for the folder; an automatic one records a failure after 10. Records the last automatic export, from "did not finish" as it begins to how it ended. |
 | `src/features/shortcuts/paletteFeedback.js` | The line the palette shows after a command that reports back. Pure; loaded by the renderer bundle and by tests. |
 | `src/features/settings/exportCopy.js` | What the auto-export row on the General page shows: the switch, the "Last export" line and its time. Pure; loaded by the renderer bundle and by tests. |
 | `test/turnClock.test.mjs`, `test/sttTurnTiming.test.mjs`, `test/exportRepositories.test.mjs`, `test/sessionMarkdown.test.mjs`, `test/exportFiles.test.mjs`, `test/exportService.test.mjs`, `test/listenServiceFinish.test.mjs`, `test/summaryLateResult.test.mjs`, `test/shortcutsRunAction.test.mjs`, `test/paletteFeedback.test.mjs`, `test/exportSettings.test.mjs`, `test/exportCopy.test.mjs` | One test file per unit above, plus the changed behaviour of `sttService`, the repositories, `listenService`, `summaryService`, `shortcutsService` and `settingsService`. |
@@ -1531,6 +1531,7 @@ describe('titles', () => {
     it('does not take the example in the prompt for a topic, and cuts a very long one', () => {
         expect(topicFromSummaryText('**Key Topic: [Topic Name]**')).toBe('');
         expect(topicFromSummaryText('**Key Topic: [WIP] Pricing**')).toBe('[WIP] Pricing');
+        expect(topicFromSummaryText('**Key Topic: [Q3] Planning [draft]**')).toBe('[Q3] Planning [draft]');
         expect(displayTitle(session(), { text: '**Key Topic: [Topic Name]**' }, OPTIONS)).toBe('Meeting 14.02');
         const long = topicFromSummaryText(`**Key Topic: ${'word '.repeat(60).trim()}**`);
         expect(long).toHaveLength(79);
@@ -1669,6 +1670,25 @@ describe('a meeting that began after its session was opened', () => {
         // The second in which listening began counts as the meeting.
         const sameSecond = { ...parts, aiMessages: [{ role: 'user', content: 'same second', sent_at: listenSecond }] };
         expect(renderSessionMarkdown(sameSecond, OPTIONS)).toContain('**[00:00] same second**');
+        // An answer that came long after a question from before the meeting does not lengthen the meeting.
+        const lateAnswer = {
+            session: parts.session,
+            transcripts: [{ speaker: 'Me', text: 'hello', started_at_ms: listenSecond * 1000 + 12_000, ended_at_ms: listenSecond * 1000 + 14_000 }],
+            aiMessages: [
+                { role: 'user', content: 'asked just before', sent_at: listenSecond - 1 },
+                { role: 'assistant', content: 'answered fifty minutes later', sent_at: listenSecond + 3000 },
+            ],
+        };
+        expect(renderSessionMarkdown(lateAnswer, OPTIONS)).toContain('duration_minutes: 1\n');
+        // The answer to a question from the meeting does: the meeting was still going when it came.
+        const answeredLate = {
+            ...lateAnswer,
+            aiMessages: [
+                { role: 'user', content: 'asked in the meeting', sent_at: listenSecond + 20 },
+                { role: 'assistant', content: 'answered five minutes later', sent_at: listenSecond + 320 },
+            ],
+        };
+        expect(renderSessionMarkdown(answeredLate, OPTIONS)).toContain('duration_minutes: 5\n');
         // A question with no time cannot be judged, so it stays.
         const untimed = { ...parts, aiMessages: [{ role: 'user', content: 'no time stored' }] };
         expect(renderSessionMarkdown(untimed, OPTIONS)).toContain('**[00:00] no time stored**');
@@ -1824,7 +1844,7 @@ function formatOffset(ms) {
 function topicFromSummaryText(text) {
     const match = /\*\*Key Topic:\s*(.+?)\*\*/.exec(String(text || ''));
     const topic = match ? match[1].trim().replace(/:$/, '').trim() : '';
-    return /^\[.*\]$/.test(topic) ? '' : fitTitle(topic);
+    return /^\[[^\[\]]*\]$/.test(topic) ? '' : fitTitle(topic);
 }
 
 /**
@@ -1961,7 +1981,8 @@ function followUpsSection(summary) {
     return ['## Suggested follow-ups', '', ...questions.map(q => `- ${q}`)].join('\n');
 }
 
-function askSection(aiMessages, startMs) {
+/** The meeting's questions, each with the answer that followed it: `atMs` when it was asked, `lastMs` when it was last heard of. */
+function askPairs(aiMessages, startMs) {
     const ordered = aiMessages
         .map((message, index) => ({ message, index }))
         .sort((a, b) => (a.message.sent_at || 0) - (b.message.sent_at || 0) || a.index - b.index)
@@ -1969,18 +1990,24 @@ function askSection(aiMessages, startMs) {
     const pairs = [];
     let open = null;
     for (const message of ordered) {
+        const atMs = (Number(message.sent_at) || 0) * 1000;
         if (message.role === 'user') {
-            open = { atMs: (Number(message.sent_at) || 0) * 1000, question: message.content, answer: null };
+            open = { atMs, lastMs: atMs, question: message.content, answer: null };
             pairs.push(open);
         } else if (message.role === 'assistant' && open) {
             open.answer = message.content;
+            open.lastMs = Math.max(open.lastMs, atMs);
             open = null;
         }
     }
     // A question from before listening began belongs to the chat before the meeting, and so does
     // its answer. `sent_at` is in whole seconds, so the second in which listening began counts as after.
     // A question with no time stays: there is nothing to judge it by.
-    const inMeeting = pairs.filter(pair => !pair.atMs || pair.atMs >= Math.floor(startMs / 1000) * 1000);
+    return pairs.filter(pair => !pair.atMs || pair.atMs >= Math.floor(startMs / 1000) * 1000);
+}
+
+function askSection(aiMessages, startMs) {
+    const inMeeting = askPairs(aiMessages, startMs);
     if (!inMeeting.length) return null;
     const blocks = inMeeting.map(pair => {
         const answer = String(pair.answer || '').trim() || '(no answer recorded)';
@@ -2036,7 +2063,8 @@ function renderSessionMarkdown(parts, options = {}) {
 
     const startMs = sessionStartMs(session);
     // A loop, not Math.max(...times): a long session has more turns than a call takes arguments.
-    const lastActivityMs = [...transcripts.map(turnEndMs), ...aiMessages.map(m => (Number(m.sent_at) || 0) * 1000)]
+    // Only what is in the document counts: an answer to a question from before the meeting is not part of it.
+    const lastActivityMs = [...transcripts.map(turnEndMs), ...askPairs(aiMessages, startMs).map(pair => pair.lastMs)]
         .reduce((latest, ms) => Math.max(latest, ms), startMs);
     const title = displayTitle(session, summary, { utcOffsetMinutes });
 
@@ -2087,6 +2115,8 @@ The export folder is usually a notes vault that the user edits and another progr
 - A file is replaced only if it is this session's own export and nobody has changed it since. The writer sets each export's modified time to the export time in its own header, so "unchanged" means the two still agree to within 2 s. That holds however long the write took and whatever clock a file server keeps.
 - The folder is never created.
 - One piece of work per folder at a time. Two exports at once (the auto-export at close and a manual one, or two sessions with the same title) would otherwise pick the same free name and write through each other. Work that waits more than 2 s for its turn fails with `folder_busy` and touches no file: each call that hangs on a dead volume holds one of the four threads Node has for file access.
+
+A fourth rule keeps a session to one file. A session's title follows the live summary until the session closes, and the file name follows the title, so an export during the meeting and the one at Stop would leave two files. The module remembers the file each session's last export wrote and removes it once the new one is in place, if it is in the same folder, is not the file just written and has not been changed. It reads that memory inside the folder's turn and looks at the earlier file twice, before the write and just before the removal: a write takes as long as the volume likes, and the user may save the earlier file meanwhile.
 
 The module also holds the two helpers its callers need. `within(ms, work)` bounds a wait: a write to a dead volume never settles and cannot be cancelled, so a caller stops waiting and the work is left to end by itself. `failureText(error)` turns a failure into a few words. A system error's own message is never shown, because it holds the full path of the user's folder and is long.
 
@@ -2347,77 +2377,170 @@ describe('trouble on the way', () => {
 
 describe('a session whose title changed', () => {
     const LATER = '2026-12-20 Rollout timeline.md';
+    const OTHER = '2026-12-20 Hiring plan.md';
+    const fsp = require('fs/promises');
 
     it('moves to its new name: the earlier file goes once the new one is written', async () => {
-        const first = await writeExport(dir, NAME, doc('s1'), 's1');
-        const second = await writeExport(dir, LATER, doc('s1', 'more'), 's1', first.path);
+        await writeExport(dir, NAME, doc('s1'), 's1');
+        const second = await writeExport(dir, LATER, doc('s1', 'more'), 's1');
         expect(second.path).toBe(path.join(dir, LATER));
         expect(names()).toEqual([LATER]);
         expect(fs.readFileSync(second.path, 'utf8')).toBe(doc('s1', 'more'));
     });
 
+    it('remembers each session\'s file separately', async () => {
+        await writeExport(dir, NAME, doc('s1'), 's1');
+        await writeExport(dir, OTHER, doc('s2'), 's2');
+        await writeExport(dir, LATER, doc('s1', 'more'), 's1');
+        expect(names()).toEqual([OTHER, LATER]);
+    });
+
+    it('leaves one file when two exports of the session are queued at once', async () => {
+        await Promise.all([writeExport(dir, NAME, doc('s1'), 's1'), writeExport(dir, LATER, doc('s1', 'more'), 's1')]);
+        expect(names()).toEqual([LATER]);
+    });
+
     it('leaves the earlier file when the user has changed it', async () => {
         const first = await writeExport(dir, NAME, doc('s1'), 's1');
         setModified(first.path, 60_000);
-        await writeExport(dir, LATER, doc('s1'), 's1', first.path);
+        await writeExport(dir, LATER, doc('s1'), 's1');
         expect(names()).toEqual([NAME, LATER]);
     });
 
-    it('leaves a file that is another session\'s, is not an export, or is in another folder', async () => {
-        const other = await writeExport(dir, NAME, doc('s2'), 's2');
-        await writeExport(dir, LATER, doc('s1'), 's1', other.path);
-        const note = path.join(dir, 'My note.md');
-        fs.writeFileSync(note, '# My own note\n');
-        await writeExport(dir, '2026-12-20 Third.md', doc('s1'), 's1', note);
-        expect(names()).toEqual([NAME, LATER, '2026-12-20 Third.md', 'My note.md'].sort());
+    it('leaves the earlier file when it is changed while the new one is being written', async () => {
+        const first = await writeExport(dir, NAME, doc('s1'), 's1');
+        const realRename = fsp.rename;
+        vi.spyOn(fsp, 'rename').mockImplementationOnce(async (from, to) => {
+            // The user saves the earlier file at this moment.
+            fs.appendFileSync(first.path, '\nmy own line\n');
+            setModified(first.path, 60_000);
+            return realRename(from, to);
+        });
+        await writeExport(dir, LATER, doc('s1', 'more'), 's1');
+        expect(names()).toEqual([NAME, LATER]);
+        expect(fs.readFileSync(first.path, 'utf8')).toContain('my own line');
+    });
 
+    it('leaves what sits at the earlier path when it is no longer this session\'s export', async () => {
+        // Another session's export has taken the name.
+        const first = await writeExport(dir, NAME, doc('s1'), 's1');
+        fs.rmSync(first.path);
+        await writeExport(dir, NAME, doc('s2'), 's2');
+        const second = await writeExport(dir, LATER, doc('s1'), 's1');
+        expect(fs.readFileSync(first.path, 'utf8')).toBe(doc('s2'));
+
+        // The user has written a note of their own over it.
+        fs.writeFileSync(second.path, '# My own note\n');
+        await writeExport(dir, '2026-12-20 Third.md', doc('s1'), 's1');
+        expect(fs.readFileSync(second.path, 'utf8')).toBe('# My own note\n');
+    });
+
+    it('leaves a file in another folder, and a link at the earlier path even to an export of this session', async () => {
         const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), 'epsilon-export-'));
         try {
             const far = await writeExport(elsewhere, NAME, doc('s1'), 's1');
-            await writeExport(dir, '2026-12-20 Fourth.md', doc('s1'), 's1', far.path);
+            const first = await writeExport(dir, NAME, doc('s1'), 's1');
             expect(fs.existsSync(far.path)).toBe(true);
+
+            fs.rmSync(first.path);
+            fs.symlinkSync(far.path, first.path);
+            await writeExport(dir, LATER, doc('s1', 'more'), 's1');
+            expect(names()).toEqual([NAME, LATER]);
+            expect(fs.lstatSync(first.path).isSymbolicLink()).toBe(true);
         } finally {
             fs.rmSync(elsewhere, { recursive: true, force: true });
         }
     });
 
-    it('keeps the earlier file when the new one cannot be written', async () => {
+    it('leaves the earlier file when it cannot be looked at', async () => {
         const first = await writeExport(dir, NAME, doc('s1'), 's1');
-        const rename = vi.spyOn(require('fs/promises'), 'rename').mockRejectedValueOnce(new Error('disk full'));
-        await expect(writeExport(dir, LATER, doc('s1'), 's1', first.path)).rejects.toThrow('disk full');
+        const realLstat = fsp.lstat;
+        vi.spyOn(fsp, 'lstat').mockImplementation((file, ...rest) => (file === first.path
+            ? Promise.reject(Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' }))
+            : realLstat(file, ...rest)));
+        await writeExport(dir, LATER, doc('s1', 'more'), 's1');
+        expect(names()).toEqual([NAME, LATER]);
+    });
+
+    it('still reports the new file when the earlier one cannot be removed', async () => {
+        await writeExport(dir, NAME, doc('s1'), 's1');
+        vi.spyOn(fsp, 'rm').mockRejectedValueOnce(Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' }));
+        const second = await writeExport(dir, LATER, doc('s1', 'more'), 's1');
+        expect(second.path).toBe(path.join(dir, LATER));
+        expect(names()).toEqual([NAME, LATER]);
+    });
+
+    it('keeps the earlier file when the new one cannot be written', async () => {
+        await writeExport(dir, NAME, doc('s1'), 's1');
+        const rename = vi.spyOn(fsp, 'rename').mockRejectedValueOnce(new Error('disk full'));
+        await expect(writeExport(dir, LATER, doc('s1'), 's1')).rejects.toThrow('disk full');
         rename.mockRestore();
         expect(names()).toEqual([NAME]);
     });
 
     it('keeps the file when the new name differs only in its capitals', async () => {
-        const first = await writeExport(dir, NAME, doc('s1'), 's1');
-        const second = await writeExport(dir, NAME.replace('Pricing changes', 'Pricing Changes'), doc('s1', 'more'), 's1', first.path);
-        // One file either way. Where case is ignored (a Mac's default) the two names are one file, replaced in
-        // place; removing "the earlier one" there would remove the export. Where it is not, the earlier one goes.
-        expect(names()).toHaveLength(1);
+        await writeExport(dir, NAME, doc('s1'), 's1');
+        const ignoresCase = fs.existsSync(path.join(dir, NAME.toUpperCase()));
+        const second = await writeExport(dir, NAME.replace('Pricing changes', 'Pricing Changes'), doc('s1', 'more'), 's1');
+        // Where case is ignored (a Mac's default) the two names are one file, replaced in place: removing "the
+        // earlier one" there would remove the export. Where it is not, both stay: names this close are never
+        // told apart, because not every network share can be trusted to.
+        expect(names()).toHaveLength(ignoresCase ? 1 : 2);
         expect(fs.readFileSync(second.path, 'utf8')).toBe(doc('s1', 'more'));
+    });
+
+    it('does not trust file numbers to tell apart two names that differ only in their capitals', async () => {
+        // Some network shares make up a file's number from its name: one file then shows a number per spelling.
+        const numberOf = file => BigInt(`0x${require('node:crypto').createHash('md5').update(path.basename(file)).digest('hex').slice(0, 12)}`);
+        const realLstat = fsp.lstat;
+        vi.spyOn(fsp, 'lstat').mockImplementation(async (file, options) => {
+            const real = await realLstat(file, options);
+            return options && options.bigint ? { dev: real.dev, ino: numberOf(file) } : real;
+        });
+        await writeExport(dir, NAME, doc('s1'), 's1');
+        const ignoresCase = fs.existsSync(path.join(dir, NAME.toUpperCase()));
+        const second = await writeExport(dir, NAME.replace('Pricing changes', 'Pricing Changes'), doc('s1', 'more'), 's1');
+        expect(names()).toHaveLength(ignoresCase ? 1 : 2);
+        expect(fs.readFileSync(second.path, 'utf8')).toBe(doc('s1', 'more'));
+    });
+
+    it('looks at one file at a time', async () => {
+        // On a volume that has stopped answering, every look in flight holds one of Node's four file threads.
+        let inFlight = 0;
+        let most = 0;
+        const realLstat = fsp.lstat;
+        vi.spyOn(fsp, 'lstat').mockImplementation(async (...args) => {
+            most = Math.max(most, ++inFlight);
+            try { return await realLstat(...args); } finally { inFlight -= 1; }
+        });
+        await writeExport(dir, NAME, doc('s1'), 's1');
+        await writeExport(dir, LATER, doc('s1', 'more'), 's1');
+        expect(names()).toEqual([LATER]);
+        expect(most).toBe(1);
     });
 
     it('never removes a second name of the file it is replacing', async () => {
         // A hard link gives one file two names on any volume, as ignoring case does on some.
         const first = await writeExport(dir, NAME, doc('s1'), 's1');
         fs.linkSync(first.path, path.join(dir, LATER));
-        const second = await writeExport(dir, LATER, doc('s1', 'more'), 's1', first.path);
+        const second = await writeExport(dir, LATER, doc('s1', 'more'), 's1');
         expect(names()).toEqual([NAME, LATER]);
         expect(fs.readFileSync(second.path, 'utf8')).toBe(doc('s1', 'more'));
     });
 
     it('removes the earlier file also when the new name already holds an older export of this session', async () => {
-        await writeExport(dir, LATER, doc('s1', 'from an earlier run'), 's1');
-        const first = await writeExport(dir, NAME, doc('s1'), 's1');
-        const second = await writeExport(dir, LATER, doc('s1', 'more'), 's1', first.path);
+        // Left by an earlier run of the app: nothing remembers it, but it is this session's and untouched.
+        fs.writeFileSync(path.join(dir, LATER), doc('s1', 'from an earlier run'));
+        setModified(path.join(dir, LATER), 0);
+        await writeExport(dir, NAME, doc('s1'), 's1');
+        const second = await writeExport(dir, LATER, doc('s1', 'more'), 's1');
         expect(names()).toEqual([LATER]);
         expect(fs.readFileSync(second.path, 'utf8')).toBe(doc('s1', 'more'));
     });
 
     it('replaces in place when the name has not changed', async () => {
         const first = await writeExport(dir, NAME, doc('s1'), 's1');
-        const again = await writeExport(dir, NAME, doc('s1', 'more'), 's1', first.path);
+        const again = await writeExport(dir, NAME, doc('s1', 'more'), 's1');
         expect(again.path).toBe(first.path);
         expect(names()).toEqual([NAME]);
         expect(fs.readFileSync(first.path, 'utf8')).toBe(doc('s1', 'more'));
@@ -2505,6 +2628,11 @@ const EDIT_TOLERANCE_MS = 2000;
 const MAX_CANDIDATES = 99;
 // How long work waits for earlier work on the same folder before it gives up.
 const BUSY_WAIT_MS = 2000;
+
+// The file each session's last export wrote, for as long as the app runs. A session's title follows the live
+// summary until the session closes, and the file name follows the title: the next export under another name
+// removes this file, so a session keeps one. Read and set inside the folder's turn only.
+const lastWritten = new Map();
 
 function exportError(code, message) {
     const error = new Error(message);
@@ -2633,16 +2761,21 @@ async function stampExportTime(file, markdown) {
 const isPlainName = name => Boolean(name) && name === path.basename(name) && name !== '.' && name !== '..';
 
 /**
- * True when both paths exist and name one file. Comparing the two as text is
+ * True when the two paths name one file, or may. Comparing them as text is
  * not enough: a volume that ignores case (the default on a Mac) gives a file
  * as many spellings as its name has letters.
  */
 async function isSameFile(a, b) {
+    // Some network shares make up a file's number from its name. Two names that differ only in their capitals
+    // are taken for one file whatever the numbers say: a wrong guess leaves a file behind and never removes one.
+    if (a.normalize('NFC').toLowerCase() === b.normalize('NFC').toLowerCase()) return true;
     const look = file => fs.lstat(file, { bigint: true }).catch(error => {
         if (error.code === 'ENOENT') return null;
         throw error;
     });
-    const [first, second] = await Promise.all([look(a), look(b)]);
+    // One after the other: on a volume that has stopped answering, each call in flight holds a file thread.
+    const first = await look(a);
+    const second = first && await look(b);
     return Boolean(first && second) && first.dev === second.dev && first.ino === second.ino;
 }
 
@@ -2670,19 +2803,21 @@ async function isSuperseded(previous, target, dir, sessionId) {
  * to a temp file of its own and is renamed over.
  *
  * A session's title can change between two exports (it follows the live
- * summary until the session closes), and the file name with it. Pass the path
- * of the session's last export as `previousPath`: once the new file is in
- * place, the old one is removed if nobody has changed it, so the session
- * keeps one file. A file the user has edited stays.
+ * summary until the session closes), and the file name with it. Once the new
+ * file is in place, the file this session's last export wrote is removed if
+ * nobody has changed it, so the session keeps one file. A file the user has
+ * edited stays.
  *
  * @returns {Promise<{ path: string }>}
  */
-async function writeExport(dir, fileName, markdown, sessionId, previousPath = null) {
+async function writeExport(dir, fileName, markdown, sessionId) {
     if (!isPlainName(fileName)) throw exportError('bad_file_name', `Not a file name: ${fileName}`);
     return inTurn(dir, async () => {
         await requireFolder(dir);
         const target = await pickTargetPath(dir, fileName, sessionId);
-        const superseded = await isSuperseded(previousPath, target, dir, sessionId);
+        // Read here, inside the folder's turn: an export of this session that was ahead in the queue has set it by now.
+        const previous = lastWritten.get(sessionId);
+        const superseded = await isSuperseded(previous, target, dir, sessionId);
         const temp = tempPath(dir, 'export');
         try {
             await fs.writeFile(temp, markdown, 'utf8');
@@ -2692,7 +2827,11 @@ async function writeExport(dir, fileName, markdown, sessionId, previousPath = nu
             await fs.rm(temp, { force: true }).catch(() => {});
             throw error;
         }
-        if (superseded) await fs.rm(previousPath, { force: true }).catch(() => {});
+        lastWritten.set(sessionId, target);
+        // Looked at again: a write takes as long as the volume likes, and the user may have saved the earlier file meanwhile.
+        if (superseded && await isSuperseded(previous, target, dir, sessionId)) {
+            await fs.rm(previous, { force: true }).catch(() => {});
+        }
         return { path: target };
     });
 }
@@ -2775,7 +2914,7 @@ module.exports = { pickTargetPath, writeExport, probeFolder, within, failureText
 - [ ] **Step 4: Run the test to verify it passes**
 
 Run: `npx vitest run test/exportFiles.test.mjs`
-Expected: PASS, `Tests  38 passed (38)`
+Expected: PASS, `Tests  46 passed (46)`
 
 - [ ] **Step 5: Commit**
 
@@ -2794,7 +2933,7 @@ git commit -m "Export: write a session file atomically and never over a note the
 
 This module must not require `listenService`: `listenService` requires it when a session closes (Task 7), and a cycle would hand one of them a half-built module. Callers pass the live session id instead. The test stubs `electron`, the four repositories and `settingsService`, and writes into a real temporary folder.
 
-Two rules about what the user reads. A failure is shown as a few words, through `failureText` from Task 5, never as a system error's own message. And `autoExport` records how a write ended only once it has something to write: a database that is closing, or an empty session, leaves the last result on the preferences page as it is. If an older export ends late because its volume hung, it does not replace the result of an export that started after it.
+Two rules about what the user reads. A failure is shown as a few words, through `failureText` from Task 5, never as a system error's own message. And `autoExport` records how a write ended only once it has something to write: a database that is closing, or an empty session, leaves the last result on the preferences page as it is. From that point the record reads "the export did not finish" until the outcome is known, so a quit while the folder is silent leaves a failure to read and not the last success. If an older export ends late because its volume hung, it does not replace the result of an export that started after it, and nothing is recorded about a folder that is no longer the export folder.
 
 A volume that has stopped answering never settles a write. The automatic export is capped by its caller (Task 7). The manual one is capped here: `exportCurrentSession` waits 5 seconds for the write, with `within` from Task 5, then reports that the folder is not answering, so the palette always gets a line to show. The write is not cancelled; if the volume comes back, the file is written.
 
@@ -3118,7 +3257,7 @@ describe('autoExport', () => {
         expect(settingsService.saveSettings).not.toHaveBeenCalled();
     });
 
-    it('records that the folder is not answering after 10 seconds, and the file if it arrives after all', async () => {
+    it('records "did not finish" at once, "not answering" after 10 seconds, and the file if it arrives after all', async () => {
         vi.useFakeTimers();
         const fsp = require('fs/promises');
         const realStat = fsp.stat;
@@ -3131,7 +3270,11 @@ describe('autoExport', () => {
         exportService.autoExport('s1').then(r => { result = r; });
         await vi.advanceTimersByTimeAsync(9999);
         expect(result).toBeUndefined();
-        expect(settingsService.saveSettings).not.toHaveBeenCalled();
+        // Until the write is known to have ended the record says it has not. A quit at this point leaves that behind.
+        expect(settingsService.saveSettings).toHaveBeenCalledTimes(1);
+        expect(settingsService.saveSettings).toHaveBeenLastCalledWith({
+            exportLastResult: { ok: false, path: '', error: 'the export did not finish', at: expect.any(Number) },
+        });
         await vi.advanceTimersByTimeAsync(1);
         expect(result).toEqual({ success: false, error: 'the folder is not answering' });
         expect(settingsService.saveSettings).toHaveBeenLastCalledWith({
@@ -3140,17 +3283,71 @@ describe('autoExport', () => {
 
         vi.useRealTimers();
         answer();
-        await vi.waitFor(() => expect(settingsService.saveSettings).toHaveBeenCalledTimes(2));
+        await vi.waitFor(() => expect(settingsService.saveSettings).toHaveBeenCalledTimes(3));
         expect(settingsService.saveSettings).toHaveBeenLastCalledWith({
             exportLastResult: { ok: true, path: path.join(dir, exported()[0]), error: '', at: expect.any(Number) },
         });
+    });
+
+    it('does not let a late success replace the result of an export that started after it', async () => {
+        vi.useFakeTimers();
+        const fsp = require('fs/promises');
+        const realStat = fsp.stat;
+        let answer;
+        const held = new Promise(resolve => { answer = resolve; });
+        vi.spyOn(fsp, 'stat').mockImplementationOnce(target => held.then(() => realStat(target)));
+
+        // The first meeting's export hangs and is given up on. The second meeting's finds the folder still busy.
+        const older = exportService.autoExport('s1');
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect((await older).success).toBe(false);
+        let newer;
+        exportService.autoExport('s2').then(r => { newer = r; });
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(newer).toEqual({ success: false, error: 'the folder is still busy' });
+        const recorded = settingsService.saveSettings.mock.calls.length;
+
+        // The folder answers: the first meeting's file arrives, but what is on record is about the second.
+        vi.useRealTimers();
+        answer();
+        await vi.waitFor(() => expect(exported()).toHaveLength(1));
+        await new Promise(resolve => setTimeout(resolve, 20));
+        expect(settingsService.saveSettings).toHaveBeenCalledTimes(recorded);
+        expect(settingsService.saveSettings).toHaveBeenLastCalledWith({
+            exportLastResult: { ok: false, path: '', error: 'the folder is still busy', at: expect.any(Number) },
+        });
+    });
+
+    it('records nothing more about a folder that is no longer the export folder', async () => {
+        vi.useFakeTimers();
+        const fsp = require('fs/promises');
+        const realStat = fsp.stat;
+        let answer;
+        const held = new Promise(resolve => { answer = resolve; });
+        vi.spyOn(fsp, 'stat').mockImplementationOnce(target => held.then(() => realStat(target)));
+
+        let result;
+        exportService.autoExport('s1').then(r => { result = r; });
+        await vi.advanceTimersByTimeAsync(5000);
+        // The user gives up on the folder and chooses another, which clears the line on the preferences page.
+        settings = { ...settings, exportFolder: path.join(dir, 'another folder') };
+        await vi.advanceTimersByTimeAsync(5000);
+        expect(result).toEqual({ success: false, error: 'the folder is not answering' });
+
+        vi.useRealTimers();
+        answer();
+        await vi.waitFor(() => expect(exported()).toHaveLength(1));
+        await new Promise(resolve => setTimeout(resolve, 20));
+        // Only the note made before the write began, when the folder was still the export folder.
+        expect(settingsService.saveSettings).toHaveBeenCalledTimes(1);
     });
 
     it('writes the file and records the result', async () => {
         const result = await exportService.autoExport('s1');
         expect(result.success).toBe(true);
         expect(exported()).toHaveLength(1);
-        expect(settingsService.saveSettings).toHaveBeenCalledWith({
+        expect(settingsService.saveSettings).toHaveBeenCalledTimes(2);
+        expect(settingsService.saveSettings).toHaveBeenLastCalledWith({
             exportLastResult: { ok: true, path: result.path, error: '', at: expect.any(Number) },
         });
     });
@@ -3174,7 +3371,7 @@ describe('autoExport', () => {
     it('records a failed write and does not throw', async () => {
         settings.exportFolder = path.join(dir, 'gone');
         expect(await exportService.autoExport('s1')).toEqual({ success: false, error: 'folder not found' });
-        expect(settingsService.saveSettings).toHaveBeenCalledWith({
+        expect(settingsService.saveSettings).toHaveBeenLastCalledWith({
             exportLastResult: { ok: false, path: '', error: 'folder not found', at: expect.any(Number) },
         });
     });
@@ -3186,11 +3383,11 @@ describe('autoExport', () => {
     });
 
     it('reports the file it wrote even when the result cannot be recorded', async () => {
-        settingsService.saveSettings.mockRejectedValueOnce(new Error('store is read-only'));
+        settingsService.saveSettings.mockRejectedValue(new Error('store is read-only'));
         const thrown = await exportService.autoExport('s1');
         expect(thrown).toEqual({ success: true, path: path.join(dir, exported()[0]) });
 
-        settingsService.saveSettings.mockResolvedValueOnce({ success: false, error: 'store is read-only' });
+        settingsService.saveSettings.mockResolvedValue({ success: false, error: 'store is read-only' });
         const refused = await exportService.autoExport('s1');
         expect(refused).toEqual({ success: true, path: thrown.path });
         expect(exported()).toHaveLength(1);
@@ -3213,8 +3410,9 @@ describe('autoExport', () => {
 
         failSlow(Object.assign(new Error(`EIO: i/o error, stat '${slow}'`), { code: 'EIO' }));
         expect(await older).toEqual({ success: false, error: 'the disk reported an error' });
-        expect(settingsService.saveSettings).toHaveBeenCalledTimes(1);
-        expect(settingsService.saveSettings).toHaveBeenCalledWith({
+        // Each export says "did not finish" as it begins. After that, only the newer one's outcome is recorded.
+        expect(settingsService.saveSettings).toHaveBeenCalledTimes(3);
+        expect(settingsService.saveSettings).toHaveBeenLastCalledWith({
             exportLastResult: { ok: true, path: newer.path, error: '', at: expect.any(Number) },
         });
     });
@@ -3258,10 +3456,8 @@ const EXPORT_WAIT_MS = 5000;
 // How long an auto-export waits before it records that the folder is not answering. Nobody is waiting on this
 // one (the close path gives up on it sooner), so it can be patient with a share that is waking up.
 const AUTO_EXPORT_WAIT_MS = 10000;
-
-// The file each session's last export wrote, for as long as the app runs. A session's title follows the live
-// summary, so a later export can carry a new name: writeExport is told about the earlier file and removes it.
-const lastExportPath = new Map();
+// What an auto-export has on record from the moment it starts writing until it knows how the write ended.
+const UNFINISHED = 'the export did not finish';
 
 /** The live listen session if there is one, else the most recent listen session. */
 async function resolveSessionId(liveSessionId) {
@@ -3303,13 +3499,6 @@ function render(parts, options) {
     };
 }
 
-/** Writes a session's file, in place of the one its last export wrote. */
-async function writeToFolder(folder, fileName, markdown, id) {
-    const written = await writeExport(folder, fileName, markdown, id, lastExportPath.get(id));
-    lastExportPath.set(id, written.path);
-    return written;
-}
-
 /** @returns {Promise<{ message: string } | { id: string, settings: object, markdown: string, fileName: string }>} */
 async function prepare(liveSessionId) {
     const id = await resolveSessionId(liveSessionId);
@@ -3342,7 +3531,7 @@ async function exportCurrentSession(liveSessionId) {
         const ready = await prepare(liveSessionId);
         if (ready.message) return { success: false, message: ready.message };
         if (!ready.settings.exportFolder) return { success: false, message: MESSAGES.noFolder };
-        const written = await within(EXPORT_WAIT_MS, writeToFolder(ready.settings.exportFolder, ready.fileName, ready.markdown, ready.id));
+        const written = await within(EXPORT_WAIT_MS, writeExport(ready.settings.exportFolder, ready.fileName, ready.markdown, ready.id));
         return { success: true, message: `Saved: ${path.basename(written.path)}`, path: written.path };
     } catch (error) {
         console.error('[Export] export failed:', error);
@@ -3357,10 +3546,13 @@ let autoExportAttempts = 0;
  * Saves how an auto-export ended, for the preferences page. Never throws:
  * the file is written or not whatever happens to this note about it.
  */
-async function recordLastResult(result, attempt) {
+async function recordLastResult(result, attempt, folder) {
     // An export that ends late (its volume hung) must not replace the result of one that started after it.
     if (attempt !== autoExportAttempts) return;
     try {
+        // The line on the preferences page is about the folder shown there, and the user may have chosen another since.
+        const current = await settingsService.getSettings();
+        if (current.exportFolder !== folder) return;
         const exportLastResult = { ok: result.success, path: result.path || '', error: result.error || '', at: Date.now() };
         const saved = await settingsService.saveSettings({ exportLastResult });
         if (saved && saved.success === false) console.error('[Export] could not record the result:', saved.error);
@@ -3372,9 +3564,10 @@ async function recordLastResult(result, attempt) {
 /**
  * Called when a listen session ends. Does nothing unless the user turned
  * auto-export on and chose a folder. Once it has something to write, it
- * records how the write ended for the preferences page: after
- * AUTO_EXPORT_WAIT_MS at the latest, so a folder that never answers leaves a
- * failure to read and not the last success. Never throws.
+ * keeps the preferences page told: "did not finish" before the write, then
+ * how the write ended, after AUTO_EXPORT_WAIT_MS at the latest. A folder that
+ * never answers therefore leaves a failure to read and not the last success,
+ * also when the app quits meanwhile. Never throws.
  */
 async function autoExport(id) {
     let parts;
@@ -3393,11 +3586,15 @@ async function autoExport(id) {
     }
 
     const attempt = ++autoExportAttempts;
+    const folder = settings.exportFolder;
+    // Said before the write begins and replaced by how it ends. If the app quits while the folder is not
+    // answering, this is what the preferences page shows at the next launch, and not the last success.
+    await recordLastResult({ success: false, error: UNFINISHED }, attempt, folder);
     let result;
     let writing = null;
     try {
         const { markdown, fileName } = render(parts, options);
-        writing = writeToFolder(settings.exportFolder, fileName, markdown, id);
+        writing = writeExport(folder, fileName, markdown, id);
         const written = await within(AUTO_EXPORT_WAIT_MS, writing);
         result = { success: true, path: written.path };
     } catch (error) {
@@ -3405,10 +3602,10 @@ async function autoExport(id) {
         result = { success: false, error: failureText(error) };
         // The wait ran out, but the write goes on. If the folder answers after all, the file is there: say so.
         if (writing && error.code === 'ETIMEDOUT') {
-            writing.then(written => recordLastResult({ success: true, path: written.path }, attempt), () => {});
+            writing.then(written => recordLastResult({ success: true, path: written.path }, attempt, folder), () => {});
         }
     }
-    await recordLastResult(result, attempt);
+    await recordLastResult(result, attempt, folder);
     return result;
 }
 
@@ -3418,7 +3615,7 @@ module.exports = { resolveSessionId, loadParts, copyCurrentSession, exportCurren
 - [ ] **Step 4: Run the test to verify it passes**
 
 Run: `npx vitest run test/exportService.test.mjs`
-Expected: PASS, `Tests  44 passed (44)`
+Expected: PASS, `Tests  46 passed (46)`
 
 - [ ] **Step 5: Commit**
 
@@ -5725,7 +5922,7 @@ git commit -m "Preferences: an Export section for the folder, auto-export and th
 - [ ] **Step 1: Run the full suite**
 
 Run: `npx vitest run`
-Expected: every file passes, with 12 more files and 230 more tests than the baseline from Task 0 (`Test Files  42 passed (42)`, `Tests  489 passed (489)` on 2026-12-21).
+Expected: every file passes, with 12 more files and 240 more tests than the baseline from Task 0 (`Test Files  42 passed (42)`, `Tests  499 passed (499)` on 2026-12-21).
 
 - [ ] **Step 2: Build the renderer**
 
