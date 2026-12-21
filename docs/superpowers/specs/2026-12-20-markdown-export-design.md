@@ -79,6 +79,7 @@ text.
 class TurnClock {
     note(speaker, nowMs)   // first call of a turn sets start; every call sets last
     take(speaker, nowMs)   // -> { startedAtMs, endedAtMs }, then clears that speaker
+    forget(speaker)        // drops a turn whose text was taken back before it was saved
 }
 ```
 
@@ -89,8 +90,9 @@ strings `sttService` already uses, `'Me'` and `'Them'`.
 
 - New method `publishSttUpdate(payload)`: calls `this.turnClock.note(payload.speaker, Date.now())`, then `this.sendToRenderer('stt-update', payload)`. The existing `this.sendToRenderer('stt-update', …)` calls inside the provider message handlers become `this.publishSttUpdate(…)`.
 - `debounceMyCompletion` and `debounceTheirCompletion` call `this.turnClock.note(…)` as well. A final result that a handler only buffers (a Deepgram final, an OpenAI `completed` event) is never sent as an `stt-update`, and a short utterance can arrive as a final with no partial before it. Between the two, every partial and final result is noted.
-- `flushMyCompletion` and `flushTheirCompletion` call `this.turnClock.take(…)` once they know there is text to save, and pass it on: `this.onTranscriptionComplete('Me', finalText, timing)`. The final `stt-update` these two methods send afterwards stays on `sendToRenderer`, so it does not open a new turn.
-- `closeSessions()` calls both flush methods after it has cleared the debounce timers and before it closes the provider sessions, then starts a fresh clock. The last thing said before Stop is saved instead of dropped.
+- New `retractMyPartial()` and `retractTheirPartial()`, called when a provider's final for an utterance is empty: a Deepgram `is_final` with no transcript, an OpenAI `completed` event with no transcript. The handlers used to ignore that result, which left the partial for the next utterance to overwrite. The words were never saved, but the clock would keep their time and stamp the speaker's next turn with it. The partial is now cleared. With nothing else buffered the clock forgets the turn; with finals buffered, the debounce the partial had stopped is started again.
+- `flushMyCompletion` and `flushTheirCompletion` call `this.turnClock.take(…)` once they know there is text to save, and pass it on: `this.onTranscriptionComplete('Me', finalText, timing)`. The final `stt-update` these two methods send afterwards stays on `sendToRenderer`, so it does not open a new turn. Both methods join buffered finals and a partial still in progress with a space. They used to run only after a final, when there was no partial; at close there can be one.
+- `closeSessions()` calls both flush methods after it has cleared the debounce timers and before it closes the provider sessions. The last thing said before Stop is saved instead of dropped. Once the sessions have closed it clears the debounce timers again and starts a fresh clock, so a result that arrived during the close cannot fire into, or date a turn of, the next session.
 
 The start is the first STT result of the turn, so it trails the speech by the
 provider's latency. The export labels nothing as exact.
@@ -334,7 +336,7 @@ the user is in preferences, not at the end of a call.
 | File | Change |
 |---|---|
 | `src/features/listen/stt/turnClock.js` | new |
-| `src/features/listen/stt/sttService.js` | `turnClock` field, `publishSttUpdate`, provider-handler call sites, timing passed from both flush methods, flush at close |
+| `src/features/listen/stt/sttService.js` | `turnClock` field, `publishSttUpdate`, provider-handler call sites, timing passed from both flush methods, flush at close, an empty final takes back its partial |
 | `src/features/listen/listenService.js` | timing passed through; `closeSession` waits for turn saves and calls new `finishSession` |
 | `src/features/listen/stt/repositories/sqlite.repository.js` | `addTranscript` writes four time columns; read order |
 | `src/features/common/config/schema.js` | two columns on `transcripts` |
@@ -361,8 +363,8 @@ All under `test/`, vitest, same `createRequire` style as the existing files.
 
 | File | Cases |
 |---|---|
-| `turnClock.test.mjs` | first `note` sets start and later ones only move the end; `take` clears one speaker and leaves the other; `take` with no `note` returns now for both |
-| `sttTurnTiming.test.mjs` (stubbed `electron`, fake timers) | every update still reaches the listen window; a turn runs from its first update to its last, not to the debounce; a final result with no partial before it still starts the turn, and a final moves its end; the update a flush sends does not start the next turn; closing saves a turn still waiting on the debounce and an interim result that never became final; closing with nothing buffered saves nothing |
+| `turnClock.test.mjs` | first `note` sets start and later ones only move the end; `take` clears one speaker and leaves the other; `take` with no `note` returns now for both; `forget` drops a turn, so the next `note` starts a new one |
+| `sttTurnTiming.test.mjs` (stubbed `electron` and provider factory, fake timers) | every update still reaches the listen window; a turn runs from its first update to its last, not to the debounce; a final result with no partial before it still starts the turn, and a final moves its end; the update a flush sends does not start the next turn; closing saves a turn still waiting on the debounce and an interim result that never became final; closing with nothing buffered saves nothing. Then through the real Deepgram and OpenAI handlers, both speakers: a turn runs from its first partial to its final; an empty final takes back its partial without dating the next turn, and finals already buffered are still saved; closing joins buffered finals and a partial with a space; a result that arrives during the close does not reach the next session |
 | `exportRepositories.test.mjs` (recording fake database) | the two columns are in the schema; `addTranscript` stores milliseconds and whole seconds, falls back to the insert time, and never stores an end before the start; turns are read by turn start; `getLatestListen` asks for the newest listen session of the current user. The same SQL is run once against a real in-memory SQLite, by hand, with Electron as Node. |
 | `sessionMarkdown.test.mjs` | full fixture (3 turns, 1 Ask pair, summary row) matches an exact expected string; each empty section is omitted with its heading; `includeTranscript: false` drops the transcript; turns order by `started_at_ms` and fall back to `start_at`; offsets switch to `h:mm:ss` at one hour and clamp at zero; a title with `:` and `"` round-trips through `readExportHeader`; the two fixed prompts never appear under follow-ups; an unanswered question renders the placeholder; an answer containing `## x` stays inside the quote |
 | `sessionMarkdown.test.mjs` (names) | placeholder title falls back to topic, then to `Meeting HH.mm`; every forbidden character becomes a space; 80-character cut lands on a word boundary; empty input returns `Meeting` |

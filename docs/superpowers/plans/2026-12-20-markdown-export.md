@@ -10,7 +10,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-20-markdown-export-design.md`. Read it first.
 
-**Rehearsed:** On 2026-12-20 every task below was run in order on a copy of the working tree. Each test failed as stated before its change and passed after it; the full suite then passed (41 files, 362 tests) and the renderer built. The "Expected" lines are from that run. If you see something else, the tree has changed since: read before you continue.
+**Rehearsed:** On 2026-12-20 every task below was run in order on a copy of the working tree. Each test failed as stated before its change and passed after it; the full suite then passed (41 files, 372 tests) and the renderer built. The "Expected" lines are from that run. If you see something else, the tree has changed since: read before you continue.
 
 **Conventions for this repo:**
 - Tests are `test/*.test.mjs`, run with `npx vitest run <file>`. They load CommonJS modules with `createRequire` and replace a module by seeding `require.cache` before requiring the module under test (the pattern is in `test/listenServiceCapture.test.mjs`). Vitest runs each file in its own process, so a seeded cache never leaks. Real `electron` and real `better-sqlite3` cannot load under vitest (`better-sqlite3` here is built for Electron's ABI), so tests stub both.
@@ -42,7 +42,7 @@ Modified:
 
 | path | change |
 |---|---|
-| `src/features/listen/stt/sttService.js` | Owns a `TurnClock`; every result shown in the listen window goes through new `publishSttUpdate` and every buffered final through the debounce methods, and both tell the clock; both flush methods pass the turn's times on; `closeSessions` flushes a pending turn instead of dropping it. |
+| `src/features/listen/stt/sttService.js` | Owns a `TurnClock`; every result shown in the listen window goes through new `publishSttUpdate` and every buffered final through the debounce methods, and both tell the clock; both flush methods pass the turn's times on; `closeSessions` flushes a pending turn instead of dropping it; an empty final result takes back the partial shown before it. |
 | `src/features/common/config/schema.js` | `transcripts` gains `started_at_ms` and `ended_at_ms`. |
 | `src/features/listen/stt/repositories/sqlite.repository.js`, `index.js` | `addTranscript` stores the turn times; turns are read back by turn start. |
 | `src/features/common/repositories/session/sqlite.repository.js`, `index.js` | New `getLatestListen`. |
@@ -67,7 +67,7 @@ Order matters: Task 6 needs the modules from Tasks 3 to 5, Task 7 needs Tasks 2,
 - [ ] **Step 1: Run the suite and write down the totals**
 
 Run: `npx vitest run`
-Expected: every file passes. On 2026-12-20 the totals were `Test Files  30 passed (30)` and `Tests  259 passed (259)`, which includes the user's uncommitted tests. Note your two numbers: Task 13 expects 11 more files and 103 more tests.
+Expected: every file passes. On 2026-12-20 the totals were `Test Files  30 passed (30)` and `Tests  259 passed (259)`, which includes the user's uncommitted tests. Note your two numbers: Task 13 expects 11 more files and 113 more tests.
 
 - [ ] **Step 2: Confirm what is uncommitted under `docs/`**
 
@@ -123,6 +123,16 @@ describe('TurnClock', () => {
         expect(clock.take('Them', 4000)).toEqual({ startedAtMs: 1200, endedAtMs: 1800 });
     });
 
+    it('forget drops a turn that came to nothing, so the next note starts a new one', () => {
+        const clock = new TurnClock();
+        clock.note('Me', 1000);
+        clock.note('Them', 1100);
+        clock.forget('Me');
+        clock.note('Me', 60000);
+        expect(clock.take('Me', 61000)).toEqual({ startedAtMs: 60000, endedAtMs: 60000 });
+        expect(clock.take('Them', 61000)).toEqual({ startedAtMs: 1100, endedAtMs: 1100 });
+    });
+
     it('returns now for both when nothing was noted', () => {
         expect(new TurnClock().take('Me', 7000)).toEqual({ startedAtMs: 7000, endedAtMs: 7000 });
     });
@@ -142,7 +152,8 @@ Expected: FAIL with `Error: Cannot find module '../src/features/listen/stt/turnC
  *
  * Pure: the caller supplies the clock. A turn opens at the first `note` and
  * closes at `take`, which is what the completion debounce calls when it
- * decides the speaker has finished.
+ * decides the speaker has finished. `forget` drops a turn whose text was
+ * taken back before it could be saved.
  */
 class TurnClock {
     constructor() {
@@ -162,6 +173,11 @@ class TurnClock {
         this.turns.delete(speaker);
         return turn ? { ...turn } : { startedAtMs: nowMs, endedAtMs: nowMs };
     }
+
+    /** `speaker`'s turn came to nothing. Drop it, so the next `note` starts a new one. */
+    forget(speaker) {
+        this.turns.delete(speaker);
+    }
 }
 
 module.exports = { TurnClock };
@@ -170,7 +186,7 @@ module.exports = { TurnClock };
 - [ ] **Step 4: Run the test to verify it passes**
 
 Run: `npx vitest run test/turnClock.test.mjs`
-Expected: PASS, `Tests  4 passed (4)`
+Expected: PASS, `Tests  5 passed (5)`
 
 - [ ] **Step 5: Commit**
 
@@ -191,13 +207,18 @@ How it works today: the provider message handlers inside `initializeSttSessions`
 
 Text enters a turn by two doors, and the clock has to stand at both. A partial result is shown with an `stt-update` (Step 6 routes those through `publishSttUpdate`). A final result is appended by `debounceMyCompletion` or `debounceTheirCompletion`, and for Deepgram finals and OpenAI `completed` events that is the only thing that happens: no `stt-update` is sent. A short utterance can arrive as a final with no partial before it, so the debounce methods note the clock too (Step 4).
 
+A provider can also take text back. Deepgram sends interim results and then a final for the same stretch of audio, and that final can be empty. OpenAI can send deltas and then a `completed` event with no transcript. The handlers ignore the empty result, which leaves the partial where the next utterance overwrites it. The words are never saved, but the clock would keep the time they arrived, and the speaker's next turn would be stamped with it, however much later it began. Step 7 makes the empty final take the partial back: with nothing else buffered the clock forgets the turn, and finals already buffered get their debounce back, which the partial had stopped.
+
+Stop can land mid-sentence, with finals in the buffer and a partial still in progress. The flush methods glue the two together with no space between them. That never showed while a flush could only follow a final. Step 5 joins them as words.
+
 - [ ] **Step 1: Write the failing test**
 
 ```js
 // test/sttTurnTiming.test.mjs
-// sttService loads electron and the model-state store at require time and
-// looks up the listen window when it sends, so all three are seeded into the
-// CJS cache first. Vitest runs each file in its own forked process.
+// sttService loads electron, the provider factory and the model-state store
+// at require time and looks up the listen window when it sends, so all four
+// are seeded into the CJS cache first. Vitest runs each file in its own
+// forked process.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
@@ -208,9 +229,20 @@ const stub = (name, exports) => {
 };
 
 const listenWindow = { isDestroyed: () => false, webContents: { send: vi.fn() } };
+// The model the store reports, the options of each provider session the
+// service opens, and what a session does when it is closed.
+let sttModel = null;
+let opened = [];
+let onClose = () => {};
 stub('electron', { BrowserWindow: { getAllWindows: () => [] } });
-stub('../src/features/common/services/modelStateService', { getCurrentModelInfo: async () => null });
+stub('../src/features/common/services/modelStateService', { getCurrentModelInfo: async () => sttModel });
 stub('../src/window/windowManager', { windowPool: new Map([['listen', listenWindow]]) });
+stub('../src/features/common/ai/factory', {
+    createSTT: async (provider, options) => {
+        opened.push(options);
+        return { close: async () => onClose(options) };
+    },
+});
 
 const SttService = require('../src/features/listen/stt/sttService');
 
@@ -302,14 +334,131 @@ describe('SttService turn timing', () => {
         expect(completed).not.toHaveBeenCalled();
     });
 });
+
+// The same clock, driven through the real provider handlers: these are the
+// call sites that decide what the clock hears about.
+describe('SttService provider results', () => {
+    let stt;
+    let completed;
+
+    // Open both sessions for a provider and return what feeds each speaker's handler a result.
+    const start = async provider => {
+        sttModel = { provider, model: 'test-model', apiKey: 'test-key' };
+        opened = [];
+        await stt.initializeSttSessions('en');
+        const handler = type => opened.find(options => options.sessionType === type).callbacks.onmessage;
+        return { Me: handler('my'), Them: handler('their') };
+    };
+    const deepgram = (transcript, isFinal) => ({ channel: { alternatives: [{ transcript }] }, is_final: isFinal });
+    const delta = text => ({ type: 'conversation.item.input_audio_transcription.delta', delta: text });
+    const done = text => ({ type: 'conversation.item.input_audio_transcription.completed', transcript: text });
+
+    beforeEach(() => {
+        vi.useFakeTimers();
+        vi.setSystemTime(1_000_000);
+        onClose = () => {};
+        stt = new SttService();
+        completed = vi.fn();
+        stt.setCallbacks({ onTranscriptionComplete: completed, onStatusUpdate: () => {} });
+    });
+
+    afterEach(() => { vi.useRealTimers(); });
+
+    for (const speaker of ['Me', 'Them']) {
+        it(`Deepgram, ${speaker}: a turn runs from its first interim result to its last final`, async () => {
+            const feed = await start('deepgram');
+            feed[speaker](deepgram('hel', false));
+            vi.setSystemTime(1_000_800);
+            feed[speaker](deepgram('hello', true));
+            vi.advanceTimersByTime(2000);
+            expect(completed).toHaveBeenCalledTimes(1);
+            expect(completed).toHaveBeenCalledWith(speaker, 'hello', { startedAtMs: 1_000_000, endedAtMs: 1_000_800 });
+        });
+
+        it(`OpenAI, ${speaker}: a turn runs from its first delta to its completed transcript`, async () => {
+            const feed = await start('openai');
+            feed[speaker](delta('Hel'));
+            vi.setSystemTime(1_000_300);
+            feed[speaker](delta('lo'));
+            vi.setSystemTime(1_000_900);
+            feed[speaker](done('Hello'));
+            vi.advanceTimersByTime(2000);
+            expect(completed).toHaveBeenCalledTimes(1);
+            expect(completed).toHaveBeenCalledWith(speaker, 'Hello', { startedAtMs: 1_000_000, endedAtMs: 1_000_900 });
+        });
+    }
+
+    it('Deepgram: an interim result its final takes back does not date the next turn', async () => {
+        const feed = await start('deepgram');
+        feed.Me(deepgram('uh', false));
+        vi.setSystemTime(1_000_500);
+        feed.Me(deepgram('', true));
+        vi.advanceTimersByTime(5000);
+        expect(completed).not.toHaveBeenCalled();
+        vi.setSystemTime(1_060_000);
+        feed.Me(deepgram('so it goes', true));
+        vi.advanceTimersByTime(2000);
+        expect(completed).toHaveBeenCalledTimes(1);
+        expect(completed).toHaveBeenCalledWith('Me', 'so it goes', { startedAtMs: 1_060_000, endedAtMs: 1_060_000 });
+    });
+
+    it('Deepgram: finals already buffered are still saved after an interim result is taken back', async () => {
+        const feed = await start('deepgram');
+        feed.Them(deepgram('hello', true));
+        vi.setSystemTime(1_001_000);
+        feed.Them(deepgram('uh', false));      // an interim result stops the debounce
+        vi.setSystemTime(1_001_500);
+        feed.Them(deepgram('', true));
+        vi.advanceTimersByTime(2000);
+        expect(completed).toHaveBeenCalledTimes(1);
+        // The end stays where the withdrawn result put it: a sound was made then.
+        expect(completed).toHaveBeenCalledWith('Them', 'hello', { startedAtMs: 1_000_000, endedAtMs: 1_001_000 });
+    });
+
+    it('OpenAI: an empty completed transcript takes back its deltas', async () => {
+        const feed = await start('openai');
+        feed.Me(delta(' '));
+        vi.setSystemTime(1_000_400);
+        feed.Me(done(''));
+        vi.setSystemTime(1_030_000);
+        feed.Me(done('Next point'));
+        vi.advanceTimersByTime(2000);
+        expect(completed).toHaveBeenCalledTimes(1);
+        expect(completed).toHaveBeenCalledWith('Me', 'Next point', { startedAtMs: 1_030_000, endedAtMs: 1_030_000 });
+    });
+
+    it('closing joins finals already buffered and a result still in progress with a space', async () => {
+        const feed = await start('deepgram');
+        feed.Them(deepgram('I think we should', true));
+        feed.Them(deepgram('ship it', false));
+        await stt.closeSessions();
+        expect(completed).toHaveBeenCalledWith('Them', 'I think we should ship it', { startedAtMs: 1_000_000, endedAtMs: 1_000_000 });
+    });
+
+    it('a result that arrives while the sessions are closing does not reach the next session', async () => {
+        let feed = await start('deepgram');
+        onClose = options => { if (options.sessionType === 'my') feed.Me(deepgram('too late', true)); };
+        await stt.closeSessions();
+        vi.advanceTimersByTime(5000);
+        expect(completed).not.toHaveBeenCalled();
+
+        onClose = () => {};
+        vi.setSystemTime(1_100_000);
+        feed = await start('deepgram');
+        feed.Me(deepgram('hello', true));
+        vi.advanceTimersByTime(2000);
+        expect(completed).toHaveBeenCalledTimes(1);
+        expect(completed).toHaveBeenCalledWith('Me', 'hello', { startedAtMs: 1_100_000, endedAtMs: 1_100_000 });
+    });
+});
 ```
 
 - [ ] **Step 2: Run the test to verify it fails**
 
 Run: `npx vitest run test/sttTurnTiming.test.mjs`
-Expected: FAIL, `Tests  8 failed | 1 passed (9)`. Most fail with `TypeError: stt.publishSttUpdate is not a function`.
+Expected: FAIL, `Tests  17 failed | 1 passed (18)`. The first group fails with `TypeError: stt.publishSttUpdate is not a function`, the provider group on its expectations.
 
-- [ ] **Step 3: Add the clock and `publishSttUpdate`**
+- [ ] **Step 3: Add the clock, `publishSttUpdate` and the two retract methods**
 
 In `src/features/listen/stt/sttService.js`, find:
 
@@ -358,6 +507,32 @@ Replace with:
         this.sendToRenderer('stt-update', payload);
     }
 
+    /**
+     * A provider's final result for an utterance came back empty, which takes
+     * back the partial it showed. Finals already buffered go on to be saved.
+     * With none, the turn never happened, and its start must not be carried
+     * into the speaker's next turn.
+     */
+    retractMyPartial() {
+        this.myCurrentUtterance = '';
+        if (!this.myCompletionBuffer) {
+            this.turnClock.forget('Me');
+        } else if (!this.myCompletionTimer) {
+            // The partial stopped the debounce. Start it again.
+            this.myCompletionTimer = setTimeout(() => this.flushMyCompletion(), COMPLETION_DEBOUNCE_MS);
+        }
+    }
+
+    retractTheirPartial() {
+        this.theirCurrentUtterance = '';
+        if (!this.theirCompletionBuffer) {
+            this.turnClock.forget('Them');
+        } else if (!this.theirCompletionTimer) {
+            // The partial stopped the debounce. Start it again.
+            this.theirCompletionTimer = setTimeout(() => this.flushTheirCompletion(), COMPLETION_DEBOUNCE_MS);
+        }
+    }
+
     flushMyCompletion() {
 ```
 
@@ -391,7 +566,7 @@ Replace with:
         this.turnClock.note('Them', Date.now());
 ```
 
-- [ ] **Step 5: Pass the turn's times from both flush methods**
+- [ ] **Step 5: Join the pending text as words, and pass the turn's times from both flush methods**
 
 The `take` call goes after the early return, so a flush with nothing to say does not close a turn.
 
@@ -405,7 +580,8 @@ In `src/features/listen/stt/sttService.js`, find:
 Replace with:
 
 ```js
-        const finalText = (this.myCompletionBuffer + this.myCurrentUtterance).trim();
+        // Finals already buffered and a result still in progress are separate words.
+        const finalText = [this.myCompletionBuffer.trim(), this.myCurrentUtterance.trim()].filter(Boolean).join(' ');
         if (!this.modelInfo || !finalText) return;
         const timing = this.turnClock.take('Me', Date.now());
 ```
@@ -432,7 +608,8 @@ In `src/features/listen/stt/sttService.js`, find:
 Replace with:
 
 ```js
-        const finalText = (this.theirCompletionBuffer + this.theirCurrentUtterance).trim();
+        // Finals already buffered and a result still in progress are separate words.
+        const finalText = [this.theirCompletionBuffer.trim(), this.theirCurrentUtterance.trim()].filter(Boolean).join(' ');
         if (!this.modelInfo || !finalText) return;
         const timing = this.turnClock.take('Them', Date.now());
 ```
@@ -479,7 +656,81 @@ grep -c "this.sendToRenderer('stt-update'" src/features/listen/stt/sttService.js
 
 Expected: `8`, then `3` (the one inside `publishSttUpdate` and the two in the flush methods).
 
-- [ ] **Step 7: Flush pending turns when the sessions close**
+- [ ] **Step 7: Let an empty final take back its partial**
+
+Both Deepgram handlers return early on an empty transcript. The line is identical in the two handlers, so a script rewrites both. It stops unless it finds the line exactly once in each. Run it from the repository root:
+
+```bash
+node - <<'EOF'
+const fs = require('fs');
+const file = 'src/features/listen/stt/sttService.js';
+const source = fs.readFileSync(file, 'utf8');
+const needle = '                if (!text || text.trim().length === 0) return;\n';
+const parts = source.split(needle);
+const onePerHandler = parts.length === 3
+    && parts[0].includes('const handleMyMessage = ') && !parts[0].includes('const handleTheirMessage = ')
+    && parts[1].includes('const handleTheirMessage = ');
+if (!onePerHandler) throw new Error('expected the Deepgram empty-result check once in each handler, found ' + (parts.length - 1));
+const check = retract => [
+    '                if (!text || text.trim().length === 0) {',
+    '                    // An empty final takes back the interim result shown before it.',
+    '                    if (message.is_final) this.' + retract + '();',
+    '                    return;',
+    '                }',
+    '',
+].join('\n');
+fs.writeFileSync(file, parts[0] + check('retractMyPartial') + parts[1] + check('retractTheirPartial') + parts[2]);
+console.log('rewrote 2 empty-result checks');
+EOF
+```
+
+Expected: `rewrote 2 empty-result checks`
+
+The OpenAI branch of each handler ignores a `completed` event with no transcript. Give each an `else`:
+
+In `src/features/listen/stt/sttService.js`, find:
+
+```js
+                        this.debounceMyCompletion(finalUtteranceText);
+                    }
+```
+
+Replace with:
+
+```js
+                        this.debounceMyCompletion(finalUtteranceText);
+                    } else {
+                        // An empty transcript takes back the deltas shown for this item.
+                        this.retractMyPartial();
+                    }
+```
+
+In `src/features/listen/stt/sttService.js`, find:
+
+```js
+                        this.debounceTheirCompletion(finalUtteranceText);
+                    }
+```
+
+Replace with:
+
+```js
+                        this.debounceTheirCompletion(finalUtteranceText);
+                    } else {
+                        // An empty transcript takes back the deltas shown for this item.
+                        this.retractTheirPartial();
+                    }
+```
+
+Then check:
+
+```bash
+grep -c "Partial();" src/features/listen/stt/sttService.js
+```
+
+Expected: `4` (two Deepgram, two OpenAI).
+
+- [ ] **Step 8: Flush pending turns when the sessions close, and leave nothing for the next session**
 
 `closeSessions()` has already cleared both debounce timers by this point, so nothing fires twice.
 
@@ -497,17 +748,36 @@ Replace with:
         // dropping it with the buffers below.
         this.flushMyCompletion();
         this.flushTheirCompletion();
-        this.turnClock = new TurnClock();
 
         const closePromises = [];
 ```
 
-- [ ] **Step 8: Run the test to verify it passes**
+A provider can deliver one more result while its session is closing, and the handlers still accept it. That would start a debounce that fires after the close and a turn whose start the next session inherits. Clear both once the sessions have closed:
+
+In `src/features/listen/stt/sttService.js`, find:
+
+```js
+        // Reset state
+```
+
+Replace with:
+
+```js
+        // Reset state. A result that arrived while the sessions were closing may
+        // have started a debounce and a turn. Neither belongs to the next session.
+        if (this.myCompletionTimer) clearTimeout(this.myCompletionTimer);
+        if (this.theirCompletionTimer) clearTimeout(this.theirCompletionTimer);
+        this.myCompletionTimer = null;
+        this.theirCompletionTimer = null;
+        this.turnClock = new TurnClock();
+```
+
+- [ ] **Step 9: Run the test to verify it passes**
 
 Run: `npx vitest run test/sttTurnTiming.test.mjs`
-Expected: PASS, `Tests  9 passed (9)`
+Expected: PASS, `Tests  18 passed (18)`
 
-- [ ] **Step 9: Commit**
+- [ ] **Step 10: Commit**
 
 ```bash
 git add src/features/listen/stt/sttService.js test/sttTurnTiming.test.mjs
@@ -3479,7 +3749,7 @@ git commit -m "Preferences: an Export section for the folder, auto-export and th
 - [ ] **Step 1: Run the full suite**
 
 Run: `npx vitest run`
-Expected: every file passes, with 11 more files and 103 more tests than the baseline from Task 0 (`Test Files  41 passed (41)`, `Tests  362 passed (362)` on 2026-12-20).
+Expected: every file passes, with 11 more files and 113 more tests than the baseline from Task 0 (`Test Files  41 passed (41)`, `Tests  372 passed (372)` on 2026-12-20).
 
 - [ ] **Step 2: Build the renderer**
 
