@@ -10,7 +10,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-20-markdown-export-design.md`. Read it first.
 
-**Rehearsed:** On 2026-12-20 every task below was run in order on a copy of the working tree. Each test failed as stated before its change and passed after it; the full suite then passed (42 files, 441 tests) and the renderer built. The "Expected" lines are from that run. If you see something else, the tree has changed since: read before you continue.
+**Rehearsed:** On 2026-12-20 every task below was run in order on a copy of the working tree. Each test failed as stated before its change and passed after it; the full suite then passed (42 files, 452 tests) and the renderer built. The "Expected" lines are from that run. If you see something else, the tree has changed since: read before you continue.
 
 **Conventions for this repo:**
 - Tests are `test/*.test.mjs`, run with `npx vitest run <file>`. They load CommonJS modules with `createRequire` and replace a module by seeding `require.cache` before requiring the module under test (the pattern is in `test/listenServiceCapture.test.mjs`). Vitest runs each file in its own process, so a seeded cache never leaks. Real `electron` and real `better-sqlite3` cannot load under vitest (`better-sqlite3` here is built for Electron's ABI), so tests stub both.
@@ -35,7 +35,7 @@ Created:
 | `src/features/export/exportFiles.js` | Chooses the target path, writes atomically, probes a folder, one piece of work per folder at a time. Node's `fs`, `path` and `crypto` only. |
 | `src/features/export/exportService.js` | Loads a session's rows, renders them, and copies, writes or auto-exports the result. A manual export waits at most 5 seconds for the folder. Records the last automatic export. |
 | `src/features/shortcuts/paletteFeedback.js` | The line the palette shows after a command that reports back. Pure; loaded by the renderer bundle and by tests. |
-| `src/features/settings/exportCopy.js` | The "Last export" line on the General page. Pure; loaded by the renderer bundle and by tests. |
+| `src/features/settings/exportCopy.js` | What the auto-export row on the General page shows: the switch, the "Last export" line and its time. Pure; loaded by the renderer bundle and by tests. |
 | `test/turnClock.test.mjs`, `test/sttTurnTiming.test.mjs`, `test/exportRepositories.test.mjs`, `test/sessionMarkdown.test.mjs`, `test/exportFiles.test.mjs`, `test/exportService.test.mjs`, `test/listenServiceFinish.test.mjs`, `test/summaryLateResult.test.mjs`, `test/shortcutsRunAction.test.mjs`, `test/paletteFeedback.test.mjs`, `test/exportSettings.test.mjs`, `test/exportCopy.test.mjs` | One test file per unit above, plus the changed behaviour of `sttService`, the repositories, `listenService`, `summaryService`, `shortcutsService` and `settingsService`. |
 
 Modified:
@@ -69,7 +69,7 @@ Order matters: Task 6 needs the modules from Tasks 3 to 5, Task 7 needs Tasks 2,
 - [ ] **Step 1: Run the suite and write down the totals**
 
 Run: `npx vitest run`
-Expected: every file passes. On 2026-12-20 the totals were `Test Files  30 passed (30)` and `Tests  259 passed (259)`, which includes the user's uncommitted tests. Note your two numbers: Task 13 expects 12 more files and 182 more tests.
+Expected: every file passes. On 2026-12-20 the totals were `Test Files  30 passed (30)` and `Tests  259 passed (259)`, which includes the user's uncommitted tests. Note your two numbers: Task 13 expects 12 more files and 193 more tests.
 
 - [ ] **Step 2: Confirm what is uncommitted under `docs/`**
 
@@ -4299,6 +4299,8 @@ Settings live in one object per user in the `epsilon-settings` electron-store. `
 
 `getExportSettings` gives every value its type whatever the settings file holds, `exportLastResult` included, so the page never formats a value of the wrong shape.
 
+When a folder is chosen, `chooseExportFolder` also clears `exportLastResult`. How the last export ended belongs to the old folder, and a failure there must not stay on the page after the user has fixed it.
+
 - [ ] **Step 1: Write the failing test**
 
 ```js
@@ -4470,6 +4472,19 @@ describe('chooseExportFolder', () => {
         expect(await settingsService.chooseExportFolder(null)).toEqual({ error: 'Epsilon could not save that folder.' });
     });
 
+    it('forgets how the last export ended when a folder is chosen, and only then', async () => {
+        const last = { ok: false, path: '', error: 'folder not found', at: 5 };
+        await settingsService.saveSettings({ exportLastResult: last });
+        dialog.showOpenDialog.mockResolvedValue({ canceled: true, filePaths: [] });
+        await settingsService.chooseExportFolder(null);
+        dialog.showOpenDialog.mockResolvedValue({ canceled: false, filePaths: [path.join(dir, 'gone')] });
+        await settingsService.chooseExportFolder(null);
+        expect((await settingsService.getExportSettings()).exportLastResult).toEqual(last);
+        dialog.showOpenDialog.mockResolvedValue({ canceled: false, filePaths: [dir] });
+        await settingsService.chooseExportFolder(null);
+        expect((await settingsService.getExportSettings()).exportLastResult).toBeNull();
+    });
+
     it('opens the picker at the folder in use', async () => {
         dialog.showOpenDialog.mockResolvedValue({ canceled: true, filePaths: [] });
         await settingsService.chooseExportFolder(null);
@@ -4493,7 +4508,7 @@ describe('chooseExportFolder', () => {
 - [ ] **Step 2: Run the test to verify it fails**
 
 Run: `npx vitest run test/exportSettings.test.mjs`
-Expected: FAIL, `Tests  16 failed (16)`, with `TypeError: settingsService.getExportSettings is not a function`
+Expected: FAIL, `Tests  17 failed (17)`, with `TypeError: settingsService.getExportSettings is not a function`
 
 - [ ] **Step 3: Add the defaults, the three functions and their exports**
 
@@ -4593,7 +4608,8 @@ async function chooseExportFolder(parentWindow) {
         console.warn('[SettingsService] Export folder cannot be used:', error.message);
         return { error: `Epsilon cannot use that folder: ${failureText(error)}` };
     }
-    const saved = await saveSettings({ exportFolder: folder });
+    // How the last export ended belongs to the old folder: a failure there says nothing about this one.
+    const saved = await saveSettings({ exportFolder: folder, exportLastResult: null });
     if (!saved.success) return { error: 'Epsilon could not save that folder.' };
     return { folder };
 }
@@ -4619,7 +4635,7 @@ Replace with:
 - [ ] **Step 4: Run the test to verify it passes**
 
 Run: `npx vitest run test/exportSettings.test.mjs`
-Expected: PASS, `Tests  16 passed (16)`
+Expected: PASS, `Tests  17 passed (17)`
 
 - [ ] **Step 5: Commit**
 
@@ -4641,20 +4657,30 @@ git commit -m "Settings: export folder, auto-export and include-transcript, with
 
 The General page is built from `pref-card`, `pref-row`, `pref-toggle`, `pref-button` and `pref-note`. Its toggles are driven by the `SETTING` map: each entry has a `get` and a `set` that returns the stored value. The page reloads on `settings-updated`, so the status line refreshes by itself after an automatic export. Use the icons that exist (`download`, `refresh`, `messageCircle`). Do not add any: `src/ui/preferences/icons.js` has the user's uncommitted edit.
 
+The page has no test of its own, so its rules live in a pure helper, `exportCopy.js`, like `updateCopy.js`:
+
+- `autoExportRow` decides what the auto-export row shows. The switch is on only when a copy will really be saved: with no folder it is off and locked, whatever is stored, and the row says to choose a folder. The last export is shown only while the switch is on, a success as the subtitle and a failure as an error.
+- `exportStatusCopy` words the last export. `timeLabel` gives its time, with the day in front when it is not today, so a line read days later does not look like today's.
+
+The Choose… button stays disabled and reads "Choosing…" from the click until the answer: the write check behind the picker can take up to 30 seconds, and the page cannot tell the picker from the check.
+
 - [ ] **Step 1: Write the failing test**
 
 ```js
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
-const { exportStatusCopy } = require('../src/features/settings/exportCopy');
+const { exportStatusCopy, autoExportRow, timeLabel } = require('../src/features/settings/exportCopy');
 
 const at1450 = () => '14:50';
 
+afterEach(() => { vi.useRealTimers(); });
+
 describe('exportStatusCopy', () => {
-    it('says nothing before the first export', () => {
+    it('says nothing before the first export, or about a value that is not a result', () => {
         expect(exportStatusCopy(null)).toBeNull();
         expect(exportStatusCopy(undefined)).toBeNull();
+        expect(exportStatusCopy('oops')).toBeNull();
     });
 
     it('names the file and the time of a successful export', () => {
@@ -4666,15 +4692,83 @@ describe('exportStatusCopy', () => {
         expect(exportStatusCopy({ ok: true, path: 'C:\\Notes\\a.md', at: 1 }, at1450).text).toBe('Last export: a.md, 14:50');
     });
 
+    it('says "saved" when it has no file name to show', () => {
+        expect(exportStatusCopy({ ok: true, path: '', error: '', at: 1 }, at1450).text).toBe('Last export: saved, 14:50');
+        expect(exportStatusCopy({ ok: true, path: '/Users/me/Vault/', error: '', at: 1 }, at1450).text).toBe('Last export: saved, 14:50');
+    });
+
     it('reports a failure as an error with its reason', () => {
         const last = { ok: false, path: '', error: 'folder not found', at: 1 };
         expect(exportStatusCopy(last, at1450)).toEqual({ text: 'Last export failed: folder not found, 14:50', kind: 'error' });
         expect(exportStatusCopy({ ok: false }, at1450).text).toBe('Last export failed: unknown error');
     });
 
-    it('prints local HH:mm by default', () => {
+    it('does not take a path for a success', () => {
+        const last = { ok: false, path: '/Users/me/Vault/a.md', error: '', at: 1 };
+        expect(exportStatusCopy(last, at1450)).toEqual({ text: 'Last export failed: unknown error, 14:50', kind: 'error' });
+    });
+
+    it('leaves the time out when none was stored', () => {
+        expect(exportStatusCopy({ ok: true, path: 'a.md', error: '', at: null }, at1450).text).toBe('Last export: a.md');
+        expect(exportStatusCopy({ ok: false, path: '', error: 'the disk is full', at: null }, at1450).text).toBe('Last export failed: the disk is full');
+    });
+
+    it('prints the time with timeLabel by default', () => {
+        vi.useFakeTimers();
+        vi.setSystemTime(new Date(2026, 11, 20, 18, 0));
         const at = new Date(2026, 11, 20, 9, 5).getTime();
         expect(exportStatusCopy({ ok: true, path: 'a.md', at }).text).toBe('Last export: a.md, 09:05');
+        const dayBefore = new Date(2026, 11, 19, 9, 5).getTime();
+        expect(exportStatusCopy({ ok: true, path: 'a.md', at: dayBefore }).text).toBe('Last export: a.md, Dec 19 at 09:05');
+    });
+});
+
+describe('timeLabel', () => {
+    const now = new Date(2026, 11, 20, 18, 0).getTime();
+
+    it('is local HH:mm for a time today', () => {
+        expect(timeLabel(new Date(2026, 11, 20, 9, 5).getTime(), now)).toBe('09:05');
+        expect(timeLabel(new Date(2026, 11, 20, 0, 0).getTime(), now)).toBe('00:00');
+    });
+
+    it('puts the day in front for a time on another day', () => {
+        expect(timeLabel(new Date(2026, 11, 19, 23, 59).getTime(), now)).toBe('Dec 19 at 23:59');
+        expect(timeLabel(new Date(2026, 0, 3, 14, 50).getTime(), now)).toBe('Jan 3 at 14:50');
+    });
+
+    it('adds the year when it is not this year', () => {
+        expect(timeLabel(new Date(2025, 11, 20, 9, 5).getTime(), now)).toBe('Dec 20 2025 at 09:05');
+    });
+});
+
+describe('autoExportRow', () => {
+    const HELP = 'Written to the export folder when you stop listening or quit';
+    const saved = { ok: true, path: '/Users/me/Vault/a.md', error: '', at: 1 };
+    const failed = { ok: false, path: '', error: 'folder not found', at: 1 };
+    const locked = { checked: false, disabled: true, subtitle: 'Choose an export folder first', error: '' };
+
+    it('is off and locked until a folder is chosen, whatever is stored', () => {
+        expect(autoExportRow({ autoEnabled: false, folder: '', lastResult: null })).toEqual(locked);
+        expect(autoExportRow({ autoEnabled: true, folder: '', lastResult: failed }, at1450)).toEqual(locked);
+        expect(autoExportRow()).toEqual(locked);
+    });
+
+    it('follows the stored switch once there is a folder', () => {
+        expect(autoExportRow({ autoEnabled: false, folder: '/vault', lastResult: null })).toEqual({ checked: false, disabled: false, subtitle: HELP, error: '' });
+        expect(autoExportRow({ autoEnabled: true, folder: '/vault', lastResult: null })).toEqual({ checked: true, disabled: false, subtitle: HELP, error: '' });
+    });
+
+    it('shows the last export while the switch is on: a success as the subtitle, a failure as an error', () => {
+        expect(autoExportRow({ autoEnabled: true, folder: '/vault', lastResult: saved }, at1450))
+            .toEqual({ checked: true, disabled: false, subtitle: 'Last export: a.md, 14:50', error: '' });
+        expect(autoExportRow({ autoEnabled: true, folder: '/vault', lastResult: failed }, at1450))
+            .toEqual({ checked: true, disabled: false, subtitle: HELP, error: 'Last export failed: folder not found, 14:50' });
+    });
+
+    it('says nothing about the last export once the switch is off', () => {
+        const off = { checked: false, disabled: false, subtitle: HELP, error: '' };
+        expect(autoExportRow({ autoEnabled: false, folder: '/vault', lastResult: failed }, at1450)).toEqual(off);
+        expect(autoExportRow({ autoEnabled: false, folder: '/vault', lastResult: saved }, at1450)).toEqual(off);
     });
 });
 ```
@@ -4688,15 +4782,35 @@ Expected: FAIL with `Error: Cannot find module '../src/features/settings/exportC
 
 ```js
 /**
- * What the General page says about the last automatic export. Pure, so the
- * wording is tested. Plain CommonJS: the renderer bundle and the tests both
- * load it.
+ * What the General page says about automatic export. Pure, so the wording
+ * and the rules are tested. Plain CommonJS: the renderer bundle and the
+ * tests both load it.
+ */
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const two = n => String(n).padStart(2, '0');
+
+/**
+ * Local HH:mm, with the day in front when it is not today: a line that is
+ * read days later must not look like today's.
+ */
+function timeLabel(ms, now = Date.now()) {
+    const d = new Date(ms);
+    const today = new Date(now);
+    const time = `${two(d.getHours())}:${two(d.getMinutes())}`;
+    if (d.toDateString() === today.toDateString()) return time;
+    const year = d.getFullYear() === today.getFullYear() ? '' : ` ${d.getFullYear()}`;
+    return `${MONTHS[d.getMonth()]} ${d.getDate()}${year} at ${time}`;
+}
+
+/**
+ * The last automatic export in one line.
  *
- * @param {{ok?: boolean, path?: string, error?: string, at?: number}|null|undefined} last  the stored `exportLastResult`
- * @param {(ms: number) => string} [formatTime]  defaults to local HH:mm
+ * @param {{ok?: boolean, path?: string, error?: string, at?: number|null}|null|undefined} last  the stored `exportLastResult`
+ * @param {(ms: number) => string} [formatTime]  defaults to timeLabel
  * @returns {{ text: string, kind: 'info'|'error' } | null}  null when nothing has been exported yet
  */
-function exportStatusCopy(last, formatTime = localTime) {
+function exportStatusCopy(last, formatTime = timeLabel) {
     if (!last || typeof last !== 'object') return null;
     const when = Number.isFinite(last.at) ? `, ${formatTime(last.at)}` : '';
     if (last.ok) {
@@ -4706,18 +4820,36 @@ function exportStatusCopy(last, formatTime = localTime) {
     return { text: `Last export failed: ${last.error || 'unknown error'}${when}`, kind: 'error' };
 }
 
-function localTime(ms) {
-    const d = new Date(ms);
-    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+const AUTO_EXPORT_HELP = 'Written to the export folder when you stop listening or quit';
+
+/**
+ * What the "Save a Markdown copy when a session ends" row shows. The switch
+ * is on only when a copy will really be saved: without a folder nothing is
+ * exported, whatever is stored. The last export is shown only while the
+ * switch is on, so a failure does not stay on the page after it is turned off.
+ *
+ * @param {{ autoEnabled?: boolean, folder?: string, lastResult?: object|null }} state
+ * @param {(ms: number) => string} [formatTime]  defaults to timeLabel
+ * @returns {{ checked: boolean, disabled: boolean, subtitle: string, error: string }}
+ */
+function autoExportRow({ autoEnabled, folder, lastResult } = {}, formatTime) {
+    if (!folder) return { checked: false, disabled: true, subtitle: 'Choose an export folder first', error: '' };
+    const last = autoEnabled ? exportStatusCopy(lastResult, formatTime) : null;
+    return {
+        checked: Boolean(autoEnabled),
+        disabled: false,
+        subtitle: last && last.kind === 'info' ? last.text : AUTO_EXPORT_HELP,
+        error: last && last.kind === 'error' ? last.text : '',
+    };
 }
 
-module.exports = { exportStatusCopy };
+module.exports = { exportStatusCopy, autoExportRow, timeLabel };
 ```
 
 - [ ] **Step 4: Run the test to verify it passes**
 
 Run: `npx vitest run test/exportCopy.test.mjs`
-Expected: PASS, `Tests  5 passed (5)`
+Expected: PASS, `Tests  15 passed (15)`
 
 - [ ] **Step 5: Register the three channels and expose them to the preferences window**
 
@@ -4765,7 +4897,7 @@ Replace with:
 
 ```js
 import { updateStatusCopy } from '../../features/settings/updateCopy.js';
-import { exportStatusCopy } from '../../features/settings/exportCopy.js';
+import { autoExportRow } from '../../features/settings/exportCopy.js';
 ```
 
 In `src/ui/preferences/GeneralPage.js`, find:
@@ -4846,7 +4978,7 @@ Replace with:
         try {
             const result = await api.chooseExportFolder();
             if (result && result.error) this.exportInfo = { ...this.exportInfo, error: result.error };
-            else if (result && result.folder) this.exportInfo = { ...this.exportInfo, folder: result.folder };
+            else if (result && result.folder) this.exportInfo = { ...this.exportInfo, folder: result.folder, lastResult: null };
         } catch (error) {
             this.exportInfo = { ...this.exportInfo, error: 'Could not open the folder picker.' };
         } finally {
@@ -4854,7 +4986,8 @@ Replace with:
         }
     }
 
-    renderToggle(id, label, disabled = false) {
+    /** `disabled` and `checked` let a row show something other than the stored value: see autoExportRow. */
+    renderToggle(id, label, disabled = false, checked = this.settings[id].value) {
         const s = this.settings[id];
 ```
 
@@ -4863,13 +4996,13 @@ The next Find is part of one line inside `renderToggle`.
 In `src/ui/preferences/GeneralPage.js`, find:
 
 ```js
-?disabled=${!s.loaded} @change=
+.checked=${s.value} ?pending=${s.pending} ?disabled=${!s.loaded} @change=
 ```
 
 Replace with:
 
 ```js
-?disabled=${!s.loaded || disabled} @change=
+.checked=${checked} ?pending=${s.pending} ?disabled=${!s.loaded || disabled} @change=
 ```
 
 In `src/ui/preferences/GeneralPage.js`, find:
@@ -4882,7 +5015,11 @@ Replace with:
 
 ```js
         const loginSubtitle = isMac ? 'Start Epsilon when you log in to your Mac' : 'Start Epsilon when you sign in';
-        const exportStatus = exportStatusCopy(this.exportInfo.lastResult);
+        const autoExport = autoExportRow({
+            autoEnabled: this.settings.exportAuto.value,
+            folder: this.exportInfo.folder,
+            lastResult: this.exportInfo.lastResult,
+        });
 ```
 
 In `src/ui/preferences/GeneralPage.js`, find:
@@ -4898,12 +5035,11 @@ Replace with:
             <pref-card>
                 <pref-row icon="download" heading="Export folder" subtitle=${this.exportInfo.folder || 'Choose where Markdown copies of your sessions are saved'}>
                     ${this.exportInfo.error ? html`<pref-note kind="error">${this.exportInfo.error}</pref-note>` : nothing}
-                    <pref-button ?disabled=${this.exportInfo.choosing} @click=${this.chooseExportFolder}>Choose…</pref-button>
+                    <pref-button ?disabled=${this.exportInfo.choosing} @click=${this.chooseExportFolder}>${this.exportInfo.choosing ? 'Choosing…' : 'Choose…'}</pref-button>
                 </pref-row>
-                <pref-row icon="refresh" heading="Save a Markdown copy when a session ends"
-                          subtitle=${exportStatus && exportStatus.kind === 'info' ? exportStatus.text : 'Written to the export folder when you stop listening or quit'}>
-                    ${exportStatus && exportStatus.kind === 'error' ? html`<pref-note kind="error">${exportStatus.text}</pref-note>` : nothing}
-                    ${this.renderToggle('exportAuto', 'Save a Markdown copy when a session ends', !this.exportInfo.folder)}
+                <pref-row icon="refresh" heading="Save a Markdown copy when a session ends" subtitle=${autoExport.subtitle}>
+                    ${autoExport.error ? html`<pref-note kind="error">${autoExport.error}</pref-note>` : nothing}
+                    ${this.renderToggle('exportAuto', 'Save a Markdown copy when a session ends', autoExport.disabled, autoExport.checked)}
                 </pref-row>
                 <pref-row icon="messageCircle" heading="Include the transcript" subtitle="Turn off to export only the summary and your Ask questions">
                     ${this.renderToggle('exportTranscript', 'Include the transcript')}
@@ -4938,7 +5074,7 @@ git commit -m "Preferences: an Export section for the folder, auto-export and th
 - [ ] **Step 1: Run the full suite**
 
 Run: `npx vitest run`
-Expected: every file passes, with 12 more files and 182 more tests than the baseline from Task 0 (`Test Files  42 passed (42)`, `Tests  441 passed (441)` on 2026-12-20).
+Expected: every file passes, with 12 more files and 193 more tests than the baseline from Task 0 (`Test Files  42 passed (42)`, `Tests  452 passed (452)` on 2026-12-20).
 
 - [ ] **Step 2: Build the renderer**
 
@@ -4965,13 +5101,13 @@ grep -nE "Header state changed to|Session exported to|Auto-export" "${TMPDIR:-/t
 
 The keys have to be pressed by a person. Give the user this list. The letters in brackets are the spec's acceptance criteria.
 
-1. Open Preferences (`Cmd+,`), General, Export. Click "Choose…" and pick a new, empty folder. If macOS asks for access to the folder, it should ask now. Turn on "Save a Markdown copy when a session ends".
+1. Open Preferences (`Cmd+,`), General, Export. Before a folder is chosen, the "Save a Markdown copy when a session ends" switch is off and cannot be clicked, and its row says "Choose an export folder first". Click "Choose…" and pick a new, empty folder. If macOS asks for access to the folder, it should ask now. The row shows the folder's path. Turn the switch on.
 2. Start a session (the Listen button, or `Cmd+Shift+\` unless you rebound it) with a stopwatch running and sound on both sides, for example a video playing while you talk. Get at least five turns in, because the live summary runs every fifth turn. Say one last sentence and press Stop within two seconds of finishing it.
 3. Look in the folder. There is exactly one `YYYY-MM-DD <title>.md` and no file starting with a dot [1]. The title is the summary's topic, not `Meeting HH.mm` [7]. The transcript ends with your last sentence [9], the turns are in the order they were spoken, and each offset is within two seconds of the stopwatch [6].
 4. Open the palette (`Cmd+K`), type `copy`, press Enter. The palette shows `Copied: <date and title>` for about a second and closes. Paste into any editor: the first lines hold `epsilon_session` [4].
 5. Open the palette, type `export`, press Enter. Do it again. The folder still holds one file. Now add a line to that file in an editor, save it, and run the command a third time. Your line is still there and a second file ending in ` (2).md` has appeared [5].
 6. Start another session, say something, and quit Epsilon (`Cmd+Q`) without pressing Stop. Start it again as in Step 3. The folder holds a file for that session [2].
-7. In Preferences the Export section shows `Last export: <file name>, HH:mm`. Turn auto-export off, run one more short session and press Stop. No new file appears [3].
+7. In Preferences the Export section shows `Last export: <file name>, HH:mm`. Turn auto-export off: that line gives way to the row's description. Run one more short session and press Stop. No new file appears [3].
 
 Optional, for the user to run in their own terminal (it reads the app's database, which an agent in auto mode is not allowed to open). The newest rows should show two numbers each, the first not larger than the second [6]:
 
