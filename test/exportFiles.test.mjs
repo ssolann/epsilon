@@ -8,6 +8,7 @@ const { writeExport, pickTargetPath, probeFolder } = require('../src/features/ex
 
 const EXPORTED_AT = Date.UTC(2026, 11, 20, 19, 50, 3);
 const NAME = '2026-12-20 Pricing changes.md';
+const SECOND = '2026-12-20 Pricing changes (2).md';
 const doc = (sessionId, body = 'body') =>
     `---\nepsilon_session: ${JSON.stringify(sessionId)}\nexported_at: "2026-12-20T19:50:03+00:00"\n---\n\n# Title\n\n${body}\n`;
 
@@ -17,7 +18,11 @@ const setModified = (file, deltaMs) => fs.utimesSync(file, new Date(EXPORTED_AT 
 const names = () => fs.readdirSync(dir).sort();
 
 beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'epsilon-export-')); });
-afterEach(() => { fs.rmSync(dir, { recursive: true, force: true }); });
+afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    fs.rmSync(dir, { recursive: true, force: true });
+});
 
 describe('writeExport', () => {
     it('writes a new file and leaves no temp file behind', async () => {
@@ -113,5 +118,134 @@ describe('a long front matter', () => {
         const result = await writeExport(dir, NAME, doc('s1', 'second export'), 's1');
         expect(result.path).toBe(path.join(dir, NAME));
         expect(names()).toEqual([NAME]);
+    });
+});
+
+/** A file-system error as Node raises it. */
+const systemError = code => Object.assign(new Error(`${code}: simulated`), { code });
+
+describe('what counts as untouched', () => {
+    it('gives an export its export time as its modified time, so a slow write or another clock cannot make it look edited', async () => {
+        const first = await writeExport(dir, NAME, doc('s1', 'first'), 's1');
+        expect(fs.statSync(first.path).mtimeMs).toBe(EXPORTED_AT);
+        const second = await writeExport(dir, NAME, doc('s1', 'second'), 's1');
+        expect(second.path).toBe(first.path);
+        expect(names()).toEqual([NAME]);
+    });
+
+    it.each([
+        [2000, NAME],
+        [2001, SECOND],
+        [-2000, NAME],
+        [-2001, SECOND],
+    ])('with a modified time %i ms from the export time, the next export goes to %s', async (deltaMs, expected) => {
+        const first = await writeExport(dir, NAME, doc('s1', 'first'), 's1');
+        setModified(first.path, deltaMs);
+        const second = await writeExport(dir, NAME, doc('s1', 'second'), 's1');
+        expect(path.basename(second.path)).toBe(expected);
+    });
+
+    it('steps past a link, even one that points nowhere, and leaves it in place', async () => {
+        fs.symlinkSync(path.join(dir, 'nowhere.md'), path.join(dir, NAME));
+        const result = await writeExport(dir, NAME, doc('s1'), 's1');
+        expect(path.basename(result.path)).toBe(SECOND);
+        expect(fs.lstatSync(path.join(dir, NAME)).isSymbolicLink()).toBe(true);
+    });
+});
+
+describe('two exports at once', () => {
+    it('writes the same session twice into one whole file, the later text last', async () => {
+        const [first, second] = await Promise.all([
+            writeExport(dir, NAME, doc('s1', 'first '.repeat(200_000)), 's1'),
+            writeExport(dir, NAME, doc('s1', 'second'), 's1'),
+        ]);
+        expect(first.path).toBe(second.path);
+        expect(fs.readFileSync(first.path, 'utf8')).toBe(doc('s1', 'second'));
+        expect(names()).toEqual([NAME]);
+    });
+
+    it('gives two sessions that share a name a whole file each', async () => {
+        const long = doc('a', 'from a '.repeat(200_000));
+        const [a, b] = await Promise.all([
+            writeExport(dir, NAME, long, 'a'),
+            writeExport(dir, NAME, doc('b', 'from b'), 'b'),
+        ]);
+        expect(path.basename(a.path)).toBe(NAME);
+        expect(path.basename(b.path)).toBe(SECOND);
+        expect(fs.readFileSync(a.path, 'utf8')).toBe(long);
+        expect(fs.readFileSync(b.path, 'utf8')).toBe(doc('b', 'from b'));
+        expect(names()).toEqual([SECOND, NAME]);
+    });
+
+    it('carries on in the same folder after an export that failed', async () => {
+        vi.spyOn(require('fs/promises'), 'rename').mockRejectedValueOnce(new Error('disk full'));
+        const [failed, next] = await Promise.allSettled([
+            writeExport(dir, NAME, doc('s1', 'first'), 's1'),
+            writeExport(dir, NAME, doc('s1', 'second'), 's1'),
+        ]);
+        expect(failed.reason.message).toBe('disk full');
+        expect(next.value.path).toBe(path.join(dir, NAME));
+        expect(names()).toEqual([NAME]);
+    });
+});
+
+describe('a folder that has stopped answering', () => {
+    it('fails the next export after two seconds without touching the folder, and leaves other folders alone', async () => {
+        const fsp = require('fs/promises');
+        const realStat = fsp.stat;
+        const stat = vi.spyOn(fsp, 'stat').mockImplementation(target => (target === dir ? new Promise(() => {}) : realStat(target)));
+        writeExport(dir, NAME, doc('s1'), 's1');   // never settles: the folder does not answer
+
+        vi.useFakeTimers();
+        const second = expect(writeExport(dir, NAME, doc('s1'), 's1')).rejects.toMatchObject({ code: 'folder_busy' });
+        const probe = expect(probeFolder(dir)).rejects.toMatchObject({ code: 'folder_busy' });
+        await vi.advanceTimersByTimeAsync(2000);
+        await second;
+        await probe;
+        vi.useRealTimers();
+        expect(stat.mock.calls.filter(([target]) => target === dir)).toHaveLength(1);
+
+        const other = fs.mkdtempSync(path.join(os.tmpdir(), 'epsilon-export-'));
+        try {
+            expect((await writeExport(other, NAME, doc('s1'), 's1')).path).toBe(path.join(other, NAME));
+        } finally {
+            fs.rmSync(other, { recursive: true, force: true });
+        }
+    });
+});
+
+describe('trouble on the way', () => {
+    it('does not take a name for free when it cannot look at it', async () => {
+        vi.spyOn(require('fs/promises'), 'lstat').mockRejectedValueOnce(systemError('EIO'));
+        await expect(writeExport(dir, NAME, doc('s1'), 's1')).rejects.toMatchObject({ code: 'EIO' });
+        expect(names()).toEqual([]);
+    });
+
+    it('removes its temp file when the text cannot be written in full', async () => {
+        vi.spyOn(require('fs/promises'), 'writeFile').mockImplementationOnce(async file => {
+            fs.writeFileSync(file, 'half a docu');
+            throw systemError('ENOSPC');
+        });
+        await expect(writeExport(dir, NAME, doc('s1'), 's1')).rejects.toMatchObject({ code: 'ENOSPC' });
+        expect(names()).toEqual([]);
+    });
+
+    it('reports a folder it may not open as that, not as a missing folder', async () => {
+        const stat = vi.spyOn(require('fs/promises'), 'stat');
+        stat.mockRejectedValueOnce(systemError('EACCES'));
+        await expect(writeExport(dir, NAME, doc('s1'), 's1')).rejects.toMatchObject({ code: 'EACCES' });
+        stat.mockRejectedValueOnce(systemError('EPERM'));
+        await expect(probeFolder(dir)).rejects.toMatchObject({ code: 'EPERM' });
+    });
+
+    it('refuses a name that would leave the folder', async () => {
+        // The export folder is one level down, so a name that escapes it still lands inside `dir`.
+        const inner = path.join(dir, 'inner');
+        fs.mkdirSync(inner);
+        for (const name of ['../outside.md', 'sub/inside.md', '..', '']) {
+            await expect(writeExport(inner, name, doc('s1'), 's1')).rejects.toMatchObject({ code: 'bad_file_name' });
+        }
+        expect(names()).toEqual(['inner']);
+        expect(fs.readdirSync(inner)).toEqual([]);
     });
 });

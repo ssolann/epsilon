@@ -1,24 +1,32 @@
 /**
  * Where an export goes on disk, and writing it there.
  *
- * `fs` and `path` only. Everything is async so a slow or hung volume cannot
- * block the main process; callers race these against a timeout.
+ * Node's `fs`, `path` and `crypto` only. Everything is async so a slow or
+ * hung volume cannot block the main process; callers race these against a
+ * timeout.
  *
- * Two rules protect the user's notes folder:
+ * Three rules protect the user's notes folder:
  *  - a file is only ever replaced if it is our own export of the same session
- *    and nobody has edited it since;
+ *    and nobody has changed it since;
  *  - the folder is never created: a missing folder is an unmounted disk or a
- *    moved vault, not a request to write somewhere new.
+ *    moved vault, not a request to write somewhere new;
+ *  - one piece of work per folder at a time, so two exports cannot pick the
+ *    same name or write through each other.
  */
 const fs = require('fs/promises');
 const path = require('path');
+const crypto = require('crypto');
 const { readExportHeader } = require('./sessionMarkdown');
 
 // Enough of a file to hold its front matter, with a long title and whatever
 // properties a notes app has added to it.
 const HEADER_BYTES = 64 * 1024;
+// An export's modified time is set to its export time. Some volumes keep
+// times only to the nearest two seconds.
 const EDIT_TOLERANCE_MS = 2000;
 const MAX_CANDIDATES = 99;
+// How long work waits for earlier work on the same folder before it gives up.
+const BUSY_WAIT_MS = 2000;
 
 function exportError(code, message) {
     const error = new Error(message);
@@ -26,41 +34,85 @@ function exportError(code, message) {
     return error;
 }
 
-async function isDirectory(dir) {
-    if (!dir) return false;
+/** Folder -> a promise that settles when the work queued for it has ended. It never rejects. */
+const queues = new Map();
+
+/**
+ * Runs `work` once earlier work on the same folder has ended.
+ *
+ * If that takes longer than BUSY_WAIT_MS the volume has most likely stopped
+ * answering. This call then fails with `folder_busy` and touches no file:
+ * each call that hangs holds one of the four threads Node has for file
+ * access, and four of them would stop file access in the whole process.
+ */
+function inTurn(dir, work) {
+    const key = path.resolve(String(dir || ''));
+    const earlier = queues.get(key);
+    let timer;
+    const turn = !earlier ? Promise.resolve(true) : Promise.race([
+        earlier.then(() => true),
+        new Promise(resolve => { timer = setTimeout(resolve, BUSY_WAIT_MS, false); }),
+    ]);
+    const result = turn.then(mine => {
+        clearTimeout(timer);
+        if (!mine) throw exportError('folder_busy', `Export folder is not answering: ${dir}`);
+        return work();
+    });
+    // What comes next waits for this work or, if this call gave up, for the work it gave up on.
+    const settled = result.then(() => {}, () => {}).then(() => earlier);
+    queues.set(key, settled);
+    settled.then(() => { if (queues.get(key) === settled) queues.delete(key); });
+    return result;
+}
+
+/** Throws `folder_missing` unless `dir` is a folder. Other trouble reaching it is thrown as it is. */
+async function requireFolder(dir) {
+    let stat = null;
     try {
-        return (await fs.stat(dir)).isDirectory();
-    } catch {
-        return false;
+        if (dir) stat = await fs.stat(dir);
+    } catch (error) {
+        if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;
+    }
+    if (!stat || !stat.isDirectory()) throw exportError('folder_missing', `Export folder not found: ${dir}`);
+}
+
+/**
+ * What is at `file` itself (a link is not followed), or null when nothing is.
+ * Any other error is thrown: failing to look does not make a name free.
+ */
+async function entryAt(file) {
+    try {
+        return await fs.lstat(file);
+    } catch (error) {
+        if (error.code === 'ENOENT') return null;
+        throw error;
     }
 }
 
-async function exists(file) {
-    try {
-        await fs.access(file);
-        return true;
-    } catch {
-        return false;
-    }
-}
-
+/** The start of a file, and when that file was last modified. */
 async function readHead(file) {
     const handle = await fs.open(file, 'r');
     try {
         const buffer = Buffer.alloc(HEADER_BYTES);
         const { bytesRead } = await handle.read(buffer, 0, HEADER_BYTES, 0);
-        return buffer.toString('utf8', 0, bytesRead);
+        const { mtimeMs } = await handle.stat();
+        return { text: buffer.toString('utf8', 0, bytesRead), mtimeMs };
     } finally {
         await handle.close();
     }
 }
 
-/** True when `file` is an export of `sessionId` that has not been modified since it was written. */
+/**
+ * True when `file` is an export of `sessionId` that nobody has changed since
+ * it was written: its modified time is still the export time in its header.
+ * A file that cannot be read is not ours to replace.
+ */
 async function isOursAndUntouched(file, sessionId) {
     try {
-        const header = readExportHeader(await readHead(file));
+        const { text, mtimeMs } = await readHead(file);
+        const header = readExportHeader(text);
         if (!header || header.sessionId !== sessionId || header.exportedAtMs === null) return false;
-        return (await fs.stat(file)).mtimeMs <= header.exportedAtMs + EDIT_TOLERANCE_MS;
+        return Math.abs(mtimeMs - header.exportedAtMs) <= EDIT_TOLERANCE_MS;
     } catch {
         return false;
     }
@@ -68,44 +120,74 @@ async function isOursAndUntouched(file, sessionId) {
 
 /**
  * `name.md`, then `name (2).md` … `name (99).md`: the first that is free, or
- * that is our own untouched export of this session.
+ * that is our own untouched export of this session. `writeExport` calls this
+ * inside the folder's turn; on its own it does not wait for other work.
  */
 async function pickTargetPath(dir, fileName, sessionId) {
     const ext = path.extname(fileName);
     const base = path.basename(fileName, ext);
     for (let n = 1; n <= MAX_CANDIDATES; n++) {
         const candidate = path.join(dir, n === 1 ? fileName : `${base} (${n})${ext}`);
-        if (!(await exists(candidate))) return candidate;
-        if (await isOursAndUntouched(candidate, sessionId)) return candidate;
+        const entry = await entryAt(candidate);
+        if (!entry) return candidate;
+        // Only a regular file is opened. A folder or a link is never ours, and a pipe would never answer.
+        if (entry.isFile() && await isOursAndUntouched(candidate, sessionId)) return candidate;
     }
     throw exportError('too_many_collisions', `More than ${MAX_CANDIDATES} files are named like ${fileName}`);
 }
 
+/** A dot-prefixed name (notes apps ignore those) that no other write is using. */
+const tempPath = (dir, kind) => path.join(dir, `.epsilon-${kind}-${crypto.randomBytes(6).toString('hex')}.tmp`);
+
+/**
+ * Gives `file` the export time in its own header as its modified time, so
+ * "untouched" depends neither on how long the write took nor on the clock of
+ * a file server. A volume that refuses keeps the time of the write.
+ */
+async function stampExportTime(file, markdown) {
+    const header = readExportHeader(markdown);
+    if (!header || header.exportedAtMs === null) return;
+    const when = new Date(header.exportedAtMs);
+    await fs.utimes(file, when, when).catch(() => {});
+}
+
+/** A name with no folder in it, so the write cannot land outside `dir`. */
+const isPlainName = name => Boolean(name) && name === path.basename(name) && name !== '.' && name !== '..';
+
 /**
  * Writes `markdown` into `dir`. The target is whole or absent: the text goes
- * to a dot-prefixed temp file (which notes apps ignore) and is renamed over.
+ * to a temp file of its own and is renamed over.
  * @returns {Promise<{ path: string }>}
  */
 async function writeExport(dir, fileName, markdown, sessionId) {
-    if (!(await isDirectory(dir))) throw exportError('folder_missing', `Export folder not found: ${dir}`);
-    const target = await pickTargetPath(dir, fileName, sessionId);
-    const temp = path.join(dir, `.${path.basename(target)}.tmp`);
-    try {
-        await fs.writeFile(temp, markdown, 'utf8');
-        await fs.rename(temp, target);
-    } catch (error) {
-        await fs.rm(temp, { force: true }).catch(() => {});
-        throw error;
-    }
-    return { path: target };
+    if (!isPlainName(fileName)) throw exportError('bad_file_name', `Not a file name: ${fileName}`);
+    return inTurn(dir, async () => {
+        await requireFolder(dir);
+        const target = await pickTargetPath(dir, fileName, sessionId);
+        const temp = tempPath(dir, 'export');
+        try {
+            await fs.writeFile(temp, markdown, 'utf8');
+            await stampExportTime(temp, markdown);
+            await fs.rename(temp, target);
+        } catch (error) {
+            await fs.rm(temp, { force: true }).catch(() => {});
+            throw error;
+        }
+        return { path: target };
+    });
 }
 
 /** Throws unless a file can be created and removed in `dir`. */
 async function probeFolder(dir) {
-    if (!(await isDirectory(dir))) throw exportError('folder_missing', `Export folder not found: ${dir}`);
-    const probe = path.join(dir, `.epsilon-probe-${process.pid}.tmp`);
-    await fs.writeFile(probe, '');
-    await fs.rm(probe, { force: true });
+    return inTurn(dir, async () => {
+        await requireFolder(dir);
+        const probe = tempPath(dir, 'probe');
+        try {
+            await fs.writeFile(probe, '');
+        } finally {
+            await fs.rm(probe, { force: true }).catch(() => {});
+        }
+    });
 }
 
 module.exports = { pickTargetPath, writeExport, probeFolder };
