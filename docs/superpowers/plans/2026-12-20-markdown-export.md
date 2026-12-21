@@ -10,7 +10,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-20-markdown-export-design.md`. Read it first.
 
-**Rehearsed:** On 2026-12-20 every task below was run in order on a copy of the working tree. Each test failed as stated before its change and passed after it; the full suite then passed (41 files, 383 tests) and the renderer built. The "Expected" lines are from that run. If you see something else, the tree has changed since: read before you continue.
+**Rehearsed:** On 2026-12-20 every task below was run in order on a copy of the working tree. Each test failed as stated before its change and passed after it; the full suite then passed (41 files, 401 tests) and the renderer built. The "Expected" lines are from that run. If you see something else, the tree has changed since: read before you continue.
 
 **Conventions for this repo:**
 - Tests are `test/*.test.mjs`, run with `npx vitest run <file>`. They load CommonJS modules with `createRequire` and replace a module by seeding `require.cache` before requiring the module under test (the pattern is in `test/listenServiceCapture.test.mjs`). Vitest runs each file in its own process, so a seeded cache never leaks. Real `electron` and real `better-sqlite3` cannot load under vitest (`better-sqlite3` here is built for Electron's ABI), so tests stub both.
@@ -32,7 +32,7 @@ Created:
 |---|---|
 | `src/features/listen/stt/turnClock.js` | When each speaker's current turn started and when it last produced text. Pure. |
 | `src/features/export/sessionMarkdown.js` | Stored rows to a Markdown document, a display title and a file name; reads the front matter of a file it wrote. Pure: no Electron, no filesystem, no clock of its own. |
-| `src/features/export/exportFiles.js` | Chooses the target path, writes atomically, probes a folder. `fs` and `path` only. |
+| `src/features/export/exportFiles.js` | Chooses the target path, writes atomically, probes a folder, one piece of work per folder at a time. Node's `fs`, `path` and `crypto` only. |
 | `src/features/export/exportService.js` | Loads a session's rows, renders them, and copies, writes or auto-exports the result. Records the last automatic export. |
 | `src/features/shortcuts/paletteFeedback.js` | The line the palette shows after a command that reports back. Pure; loaded by the renderer bundle and by tests. |
 | `src/features/settings/exportCopy.js` | The "Last export" line on the General page. Pure; loaded by the renderer bundle and by tests. |
@@ -68,7 +68,7 @@ Order matters: Task 6 needs the modules from Tasks 3 to 5, Task 7 needs Tasks 2,
 - [ ] **Step 1: Run the suite and write down the totals**
 
 Run: `npx vitest run`
-Expected: every file passes. On 2026-12-20 the totals were `Test Files  30 passed (30)` and `Tests  259 passed (259)`, which includes the user's uncommitted tests. Note your two numbers: Task 13 expects 11 more files and 124 more tests.
+Expected: every file passes. On 2026-12-20 the totals were `Test Files  30 passed (30)` and `Tests  259 passed (259)`, which includes the user's uncommitted tests. Note your two numbers: Task 13 expects 11 more files and 142 more tests.
 
 - [ ] **Step 2: Confirm what is uncommitted under `docs/`**
 
@@ -1761,7 +1761,11 @@ git commit -m "Export: render a session as Markdown, with its title and file nam
 - Create: `src/features/export/exportFiles.js`
 - Test: `test/exportFiles.test.mjs`
 
-The export folder is usually a notes vault that the user edits and another program may sync. Two rules follow, and the tests hold both: a file is replaced only if it is this session's own export and has not been modified since it was written, and the folder is never created.
+The export folder is usually a notes vault that the user edits and another program may sync. It may also be on a network share or in iCloud, where a file can take seconds to answer or never answer. Three rules follow, and the tests hold them:
+
+- A file is replaced only if it is this session's own export and nobody has changed it since. The writer sets each export's modified time to the export time in its own header, so "unchanged" means the two still agree to within 2 s. That holds however long the write took and whatever clock a file server keeps.
+- The folder is never created.
+- One piece of work per folder at a time. Two exports at once (the auto-export at close and a manual one, or two sessions with the same title) would otherwise pick the same free name and write through each other. Work that waits more than 2 s for its turn fails with `folder_busy` and touches no file: each call that hangs on a dead volume holds one of the four threads Node has for file access.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -1776,6 +1780,7 @@ const { writeExport, pickTargetPath, probeFolder } = require('../src/features/ex
 
 const EXPORTED_AT = Date.UTC(2026, 11, 20, 19, 50, 3);
 const NAME = '2026-12-20 Pricing changes.md';
+const SECOND = '2026-12-20 Pricing changes (2).md';
 const doc = (sessionId, body = 'body') =>
     `---\nepsilon_session: ${JSON.stringify(sessionId)}\nexported_at: "2026-12-20T19:50:03+00:00"\n---\n\n# Title\n\n${body}\n`;
 
@@ -1785,7 +1790,11 @@ const setModified = (file, deltaMs) => fs.utimesSync(file, new Date(EXPORTED_AT 
 const names = () => fs.readdirSync(dir).sort();
 
 beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'epsilon-export-')); });
-afterEach(() => { fs.rmSync(dir, { recursive: true, force: true }); });
+afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    fs.rmSync(dir, { recursive: true, force: true });
+});
 
 describe('writeExport', () => {
     it('writes a new file and leaves no temp file behind', async () => {
@@ -1883,6 +1892,135 @@ describe('a long front matter', () => {
         expect(names()).toEqual([NAME]);
     });
 });
+
+/** A file-system error as Node raises it. */
+const systemError = code => Object.assign(new Error(`${code}: simulated`), { code });
+
+describe('what counts as untouched', () => {
+    it('gives an export its export time as its modified time, so a slow write or another clock cannot make it look edited', async () => {
+        const first = await writeExport(dir, NAME, doc('s1', 'first'), 's1');
+        expect(fs.statSync(first.path).mtimeMs).toBe(EXPORTED_AT);
+        const second = await writeExport(dir, NAME, doc('s1', 'second'), 's1');
+        expect(second.path).toBe(first.path);
+        expect(names()).toEqual([NAME]);
+    });
+
+    it.each([
+        [2000, NAME],
+        [2001, SECOND],
+        [-2000, NAME],
+        [-2001, SECOND],
+    ])('with a modified time %i ms from the export time, the next export goes to %s', async (deltaMs, expected) => {
+        const first = await writeExport(dir, NAME, doc('s1', 'first'), 's1');
+        setModified(first.path, deltaMs);
+        const second = await writeExport(dir, NAME, doc('s1', 'second'), 's1');
+        expect(path.basename(second.path)).toBe(expected);
+    });
+
+    it('steps past a link, even one that points nowhere, and leaves it in place', async () => {
+        fs.symlinkSync(path.join(dir, 'nowhere.md'), path.join(dir, NAME));
+        const result = await writeExport(dir, NAME, doc('s1'), 's1');
+        expect(path.basename(result.path)).toBe(SECOND);
+        expect(fs.lstatSync(path.join(dir, NAME)).isSymbolicLink()).toBe(true);
+    });
+});
+
+describe('two exports at once', () => {
+    it('writes the same session twice into one whole file, the later text last', async () => {
+        const [first, second] = await Promise.all([
+            writeExport(dir, NAME, doc('s1', 'first '.repeat(200_000)), 's1'),
+            writeExport(dir, NAME, doc('s1', 'second'), 's1'),
+        ]);
+        expect(first.path).toBe(second.path);
+        expect(fs.readFileSync(first.path, 'utf8')).toBe(doc('s1', 'second'));
+        expect(names()).toEqual([NAME]);
+    });
+
+    it('gives two sessions that share a name a whole file each', async () => {
+        const long = doc('a', 'from a '.repeat(200_000));
+        const [a, b] = await Promise.all([
+            writeExport(dir, NAME, long, 'a'),
+            writeExport(dir, NAME, doc('b', 'from b'), 'b'),
+        ]);
+        expect(path.basename(a.path)).toBe(NAME);
+        expect(path.basename(b.path)).toBe(SECOND);
+        expect(fs.readFileSync(a.path, 'utf8')).toBe(long);
+        expect(fs.readFileSync(b.path, 'utf8')).toBe(doc('b', 'from b'));
+        expect(names()).toEqual([SECOND, NAME]);
+    });
+
+    it('carries on in the same folder after an export that failed', async () => {
+        vi.spyOn(require('fs/promises'), 'rename').mockRejectedValueOnce(new Error('disk full'));
+        const [failed, next] = await Promise.allSettled([
+            writeExport(dir, NAME, doc('s1', 'first'), 's1'),
+            writeExport(dir, NAME, doc('s1', 'second'), 's1'),
+        ]);
+        expect(failed.reason.message).toBe('disk full');
+        expect(next.value.path).toBe(path.join(dir, NAME));
+        expect(names()).toEqual([NAME]);
+    });
+});
+
+describe('a folder that has stopped answering', () => {
+    it('fails the next export after two seconds without touching the folder, and leaves other folders alone', async () => {
+        const fsp = require('fs/promises');
+        const realStat = fsp.stat;
+        const stat = vi.spyOn(fsp, 'stat').mockImplementation(target => (target === dir ? new Promise(() => {}) : realStat(target)));
+        writeExport(dir, NAME, doc('s1'), 's1');   // never settles: the folder does not answer
+
+        vi.useFakeTimers();
+        const second = expect(writeExport(dir, NAME, doc('s1'), 's1')).rejects.toMatchObject({ code: 'folder_busy' });
+        const probe = expect(probeFolder(dir)).rejects.toMatchObject({ code: 'folder_busy' });
+        await vi.advanceTimersByTimeAsync(2000);
+        await second;
+        await probe;
+        vi.useRealTimers();
+        expect(stat.mock.calls.filter(([target]) => target === dir)).toHaveLength(1);
+
+        const other = fs.mkdtempSync(path.join(os.tmpdir(), 'epsilon-export-'));
+        try {
+            expect((await writeExport(other, NAME, doc('s1'), 's1')).path).toBe(path.join(other, NAME));
+        } finally {
+            fs.rmSync(other, { recursive: true, force: true });
+        }
+    });
+});
+
+describe('trouble on the way', () => {
+    it('does not take a name for free when it cannot look at it', async () => {
+        vi.spyOn(require('fs/promises'), 'lstat').mockRejectedValueOnce(systemError('EIO'));
+        await expect(writeExport(dir, NAME, doc('s1'), 's1')).rejects.toMatchObject({ code: 'EIO' });
+        expect(names()).toEqual([]);
+    });
+
+    it('removes its temp file when the text cannot be written in full', async () => {
+        vi.spyOn(require('fs/promises'), 'writeFile').mockImplementationOnce(async file => {
+            fs.writeFileSync(file, 'half a docu');
+            throw systemError('ENOSPC');
+        });
+        await expect(writeExport(dir, NAME, doc('s1'), 's1')).rejects.toMatchObject({ code: 'ENOSPC' });
+        expect(names()).toEqual([]);
+    });
+
+    it('reports a folder it may not open as that, not as a missing folder', async () => {
+        const stat = vi.spyOn(require('fs/promises'), 'stat');
+        stat.mockRejectedValueOnce(systemError('EACCES'));
+        await expect(writeExport(dir, NAME, doc('s1'), 's1')).rejects.toMatchObject({ code: 'EACCES' });
+        stat.mockRejectedValueOnce(systemError('EPERM'));
+        await expect(probeFolder(dir)).rejects.toMatchObject({ code: 'EPERM' });
+    });
+
+    it('refuses a name that would leave the folder', async () => {
+        // The export folder is one level down, so a name that escapes it still lands inside `dir`.
+        const inner = path.join(dir, 'inner');
+        fs.mkdirSync(inner);
+        for (const name of ['../outside.md', 'sub/inside.md', '..', '']) {
+            await expect(writeExport(inner, name, doc('s1'), 's1')).rejects.toMatchObject({ code: 'bad_file_name' });
+        }
+        expect(names()).toEqual(['inner']);
+        expect(fs.readdirSync(inner)).toEqual([]);
+    });
+});
 ```
 
 - [ ] **Step 2: Run the test to verify it fails**
@@ -1896,24 +2034,32 @@ Expected: FAIL with `Error: Cannot find module '../src/features/export/exportFil
 /**
  * Where an export goes on disk, and writing it there.
  *
- * `fs` and `path` only. Everything is async so a slow or hung volume cannot
- * block the main process; callers race these against a timeout.
+ * Node's `fs`, `path` and `crypto` only. Everything is async so a slow or
+ * hung volume cannot block the main process; callers race these against a
+ * timeout.
  *
- * Two rules protect the user's notes folder:
+ * Three rules protect the user's notes folder:
  *  - a file is only ever replaced if it is our own export of the same session
- *    and nobody has edited it since;
+ *    and nobody has changed it since;
  *  - the folder is never created: a missing folder is an unmounted disk or a
- *    moved vault, not a request to write somewhere new.
+ *    moved vault, not a request to write somewhere new;
+ *  - one piece of work per folder at a time, so two exports cannot pick the
+ *    same name or write through each other.
  */
 const fs = require('fs/promises');
 const path = require('path');
+const crypto = require('crypto');
 const { readExportHeader } = require('./sessionMarkdown');
 
 // Enough of a file to hold its front matter, with a long title and whatever
 // properties a notes app has added to it.
 const HEADER_BYTES = 64 * 1024;
+// An export's modified time is set to its export time. Some volumes keep
+// times only to the nearest two seconds.
 const EDIT_TOLERANCE_MS = 2000;
 const MAX_CANDIDATES = 99;
+// How long work waits for earlier work on the same folder before it gives up.
+const BUSY_WAIT_MS = 2000;
 
 function exportError(code, message) {
     const error = new Error(message);
@@ -1921,41 +2067,85 @@ function exportError(code, message) {
     return error;
 }
 
-async function isDirectory(dir) {
-    if (!dir) return false;
+/** Folder -> a promise that settles when the work queued for it has ended. It never rejects. */
+const queues = new Map();
+
+/**
+ * Runs `work` once earlier work on the same folder has ended.
+ *
+ * If that takes longer than BUSY_WAIT_MS the volume has most likely stopped
+ * answering. This call then fails with `folder_busy` and touches no file:
+ * each call that hangs holds one of the four threads Node has for file
+ * access, and four of them would stop file access in the whole process.
+ */
+function inTurn(dir, work) {
+    const key = path.resolve(String(dir || ''));
+    const earlier = queues.get(key);
+    let timer;
+    const turn = !earlier ? Promise.resolve(true) : Promise.race([
+        earlier.then(() => true),
+        new Promise(resolve => { timer = setTimeout(resolve, BUSY_WAIT_MS, false); }),
+    ]);
+    const result = turn.then(mine => {
+        clearTimeout(timer);
+        if (!mine) throw exportError('folder_busy', `Export folder is not answering: ${dir}`);
+        return work();
+    });
+    // What comes next waits for this work or, if this call gave up, for the work it gave up on.
+    const settled = result.then(() => {}, () => {}).then(() => earlier);
+    queues.set(key, settled);
+    settled.then(() => { if (queues.get(key) === settled) queues.delete(key); });
+    return result;
+}
+
+/** Throws `folder_missing` unless `dir` is a folder. Other trouble reaching it is thrown as it is. */
+async function requireFolder(dir) {
+    let stat = null;
     try {
-        return (await fs.stat(dir)).isDirectory();
-    } catch {
-        return false;
+        if (dir) stat = await fs.stat(dir);
+    } catch (error) {
+        if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;
+    }
+    if (!stat || !stat.isDirectory()) throw exportError('folder_missing', `Export folder not found: ${dir}`);
+}
+
+/**
+ * What is at `file` itself (a link is not followed), or null when nothing is.
+ * Any other error is thrown: failing to look does not make a name free.
+ */
+async function entryAt(file) {
+    try {
+        return await fs.lstat(file);
+    } catch (error) {
+        if (error.code === 'ENOENT') return null;
+        throw error;
     }
 }
 
-async function exists(file) {
-    try {
-        await fs.access(file);
-        return true;
-    } catch {
-        return false;
-    }
-}
-
+/** The start of a file, and when that file was last modified. */
 async function readHead(file) {
     const handle = await fs.open(file, 'r');
     try {
         const buffer = Buffer.alloc(HEADER_BYTES);
         const { bytesRead } = await handle.read(buffer, 0, HEADER_BYTES, 0);
-        return buffer.toString('utf8', 0, bytesRead);
+        const { mtimeMs } = await handle.stat();
+        return { text: buffer.toString('utf8', 0, bytesRead), mtimeMs };
     } finally {
         await handle.close();
     }
 }
 
-/** True when `file` is an export of `sessionId` that has not been modified since it was written. */
+/**
+ * True when `file` is an export of `sessionId` that nobody has changed since
+ * it was written: its modified time is still the export time in its header.
+ * A file that cannot be read is not ours to replace.
+ */
 async function isOursAndUntouched(file, sessionId) {
     try {
-        const header = readExportHeader(await readHead(file));
+        const { text, mtimeMs } = await readHead(file);
+        const header = readExportHeader(text);
         if (!header || header.sessionId !== sessionId || header.exportedAtMs === null) return false;
-        return (await fs.stat(file)).mtimeMs <= header.exportedAtMs + EDIT_TOLERANCE_MS;
+        return Math.abs(mtimeMs - header.exportedAtMs) <= EDIT_TOLERANCE_MS;
     } catch {
         return false;
     }
@@ -1963,44 +2153,74 @@ async function isOursAndUntouched(file, sessionId) {
 
 /**
  * `name.md`, then `name (2).md` … `name (99).md`: the first that is free, or
- * that is our own untouched export of this session.
+ * that is our own untouched export of this session. `writeExport` calls this
+ * inside the folder's turn; on its own it does not wait for other work.
  */
 async function pickTargetPath(dir, fileName, sessionId) {
     const ext = path.extname(fileName);
     const base = path.basename(fileName, ext);
     for (let n = 1; n <= MAX_CANDIDATES; n++) {
         const candidate = path.join(dir, n === 1 ? fileName : `${base} (${n})${ext}`);
-        if (!(await exists(candidate))) return candidate;
-        if (await isOursAndUntouched(candidate, sessionId)) return candidate;
+        const entry = await entryAt(candidate);
+        if (!entry) return candidate;
+        // Only a regular file is opened. A folder or a link is never ours, and a pipe would never answer.
+        if (entry.isFile() && await isOursAndUntouched(candidate, sessionId)) return candidate;
     }
     throw exportError('too_many_collisions', `More than ${MAX_CANDIDATES} files are named like ${fileName}`);
 }
 
+/** A dot-prefixed name (notes apps ignore those) that no other write is using. */
+const tempPath = (dir, kind) => path.join(dir, `.epsilon-${kind}-${crypto.randomBytes(6).toString('hex')}.tmp`);
+
+/**
+ * Gives `file` the export time in its own header as its modified time, so
+ * "untouched" depends neither on how long the write took nor on the clock of
+ * a file server. A volume that refuses keeps the time of the write.
+ */
+async function stampExportTime(file, markdown) {
+    const header = readExportHeader(markdown);
+    if (!header || header.exportedAtMs === null) return;
+    const when = new Date(header.exportedAtMs);
+    await fs.utimes(file, when, when).catch(() => {});
+}
+
+/** A name with no folder in it, so the write cannot land outside `dir`. */
+const isPlainName = name => Boolean(name) && name === path.basename(name) && name !== '.' && name !== '..';
+
 /**
  * Writes `markdown` into `dir`. The target is whole or absent: the text goes
- * to a dot-prefixed temp file (which notes apps ignore) and is renamed over.
+ * to a temp file of its own and is renamed over.
  * @returns {Promise<{ path: string }>}
  */
 async function writeExport(dir, fileName, markdown, sessionId) {
-    if (!(await isDirectory(dir))) throw exportError('folder_missing', `Export folder not found: ${dir}`);
-    const target = await pickTargetPath(dir, fileName, sessionId);
-    const temp = path.join(dir, `.${path.basename(target)}.tmp`);
-    try {
-        await fs.writeFile(temp, markdown, 'utf8');
-        await fs.rename(temp, target);
-    } catch (error) {
-        await fs.rm(temp, { force: true }).catch(() => {});
-        throw error;
-    }
-    return { path: target };
+    if (!isPlainName(fileName)) throw exportError('bad_file_name', `Not a file name: ${fileName}`);
+    return inTurn(dir, async () => {
+        await requireFolder(dir);
+        const target = await pickTargetPath(dir, fileName, sessionId);
+        const temp = tempPath(dir, 'export');
+        try {
+            await fs.writeFile(temp, markdown, 'utf8');
+            await stampExportTime(temp, markdown);
+            await fs.rename(temp, target);
+        } catch (error) {
+            await fs.rm(temp, { force: true }).catch(() => {});
+            throw error;
+        }
+        return { path: target };
+    });
 }
 
 /** Throws unless a file can be created and removed in `dir`. */
 async function probeFolder(dir) {
-    if (!(await isDirectory(dir))) throw exportError('folder_missing', `Export folder not found: ${dir}`);
-    const probe = path.join(dir, `.epsilon-probe-${process.pid}.tmp`);
-    await fs.writeFile(probe, '');
-    await fs.rm(probe, { force: true });
+    return inTurn(dir, async () => {
+        await requireFolder(dir);
+        const probe = tempPath(dir, 'probe');
+        try {
+            await fs.writeFile(probe, '');
+        } finally {
+            await fs.rm(probe, { force: true }).catch(() => {});
+        }
+    });
 }
 
 module.exports = { pickTargetPath, writeExport, probeFolder };
@@ -2009,7 +2229,7 @@ module.exports = { pickTargetPath, writeExport, probeFolder };
 - [ ] **Step 4: Run the test to verify it passes**
 
 Run: `npx vitest run test/exportFiles.test.mjs`
-Expected: PASS, `Tests  12 passed (12)`
+Expected: PASS, `Tests  26 passed (26)`
 
 - [ ] **Step 5: Commit**
 
@@ -2155,6 +2375,16 @@ describe('exportCurrentSession', () => {
         settings.exportFolder = path.join(dir, 'gone');
         expect(await exportService.exportCurrentSession('s1')).toEqual({ success: false, message: 'Export failed: folder not found' });
     });
+
+    it.each([
+        ['EACCES', 'no permission to write to the folder'],
+        ['EROFS', 'the folder is read-only'],
+        ['ENOSPC', 'the disk is full'],
+        ['folder_busy', 'the folder is not answering'],
+    ])('puts a %s failure into words', async (code, words) => {
+        vi.spyOn(require('fs/promises'), 'stat').mockRejectedValueOnce(Object.assign(new Error(`${code}: simulated`), { code }));
+        expect(await exportService.exportCurrentSession('s1')).toEqual({ success: false, message: `Export failed: ${words}` });
+    });
 });
 
 describe('autoExport', () => {
@@ -2229,10 +2459,21 @@ const MESSAGES = {
     noFolder: 'Choose an export folder in Preferences first',
 };
 
+// What went wrong, by the code on the error: the file writer's own codes, then Node's.
+const FAILURES = new Map([
+    ['folder_missing', 'folder not found'],
+    ['folder_busy', 'the folder is not answering'],
+    ['too_many_collisions', 'too many files with this name'],
+    ['ENOENT', 'folder not found'],
+    ['ENOTDIR', 'folder not found'],
+    ['EACCES', 'no permission to write to the folder'],
+    ['EPERM', 'no permission to write to the folder'],
+    ['EROFS', 'the folder is read-only'],
+    ['ENOSPC', 'the disk is full'],
+]);
+
 function failureText(error) {
-    if (error && error.code === 'folder_missing') return 'folder not found';
-    if (error && error.code === 'too_many_collisions') return 'too many files with this name';
-    return (error && error.message) || 'unknown error';
+    return (error && (FAILURES.get(error.code) || error.message)) || 'unknown error';
 }
 
 /** The live listen session if there is one, else the most recent listen session. */
@@ -2343,7 +2584,7 @@ module.exports = { resolveSessionId, loadParts, copyCurrentSession, exportCurren
 - [ ] **Step 4: Run the test to verify it passes**
 
 Run: `npx vitest run test/exportService.test.mjs`
-Expected: PASS, `Tests  14 passed (14)`
+Expected: PASS, `Tests  18 passed (18)`
 
 - [ ] **Step 5: Commit**
 
@@ -3878,7 +4119,7 @@ git commit -m "Preferences: an Export section for the folder, auto-export and th
 - [ ] **Step 1: Run the full suite**
 
 Run: `npx vitest run`
-Expected: every file passes, with 11 more files and 124 more tests than the baseline from Task 0 (`Test Files  41 passed (41)`, `Tests  383 passed (383)` on 2026-12-20).
+Expected: every file passes, with 11 more files and 142 more tests than the baseline from Task 0 (`Test Files  41 passed (41)`, `Tests  401 passed (401)` on 2026-12-20).
 
 - [ ] **Step 2: Build the renderer**
 

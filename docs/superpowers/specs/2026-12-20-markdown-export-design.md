@@ -210,7 +210,7 @@ split) and at most 200 UTF-8 bytes, at a word boundary when the part that fits
 has one. 200 bytes leaves room for the date, ` (99)`, `.md` and a temp-file
 affix inside the 255 bytes most volumes allow for a file name.
 
-### `src/features/export/exportFiles.js` (new, `fs/promises` and `path` only)
+### `src/features/export/exportFiles.js` (new; Node's `fs/promises`, `path` and `crypto` only)
 
 ```js
 pickTargetPath(dir, fileName, sessionId) -> Promise<string>
@@ -221,17 +221,39 @@ probeFolder(dir) -> Promise<void>   // writes and removes a temp file; rejects i
 All three are async, so a slow or hung volume cannot block the main process
 and the 3 s cap in `finishSession` can take effect.
 
+`writeExport` and `probeFolder` take turns per folder: work on a folder starts
+when earlier work on it has ended. Without that, two exports at once (the
+auto-export at close and a manual one, or two sessions with the same title)
+see the same name as free and write through each other. Work that has waited
+2 s for its turn fails with `folder_busy` and touches no file. A volume that
+has stopped answering therefore holds one of the four threads Node has for
+file access, and not all of them. Other folders are not held up.
+
 `pickTargetPath` tries `name.md`, then `name (2).md` up to `name (99).md`, and
 returns the first candidate that either does not exist, or is ours and
 untouched. "Ours" means the first 64 KB hold front matter with the same
 `epsilon_session`. That is room for a long title and for properties a notes app adds.
-"Untouched" means the file's mtime is no later than its own `exported_at` plus
-2 s. After 99 candidates it throws `too_many_collisions`.
+"Untouched" means the file's modified time is within 2 s of its own
+`exported_at`, earlier or later. `writeExport` sets the modified time of each
+file it writes to that file's `exported_at`, so the comparison depends neither
+on how long the write took nor on the clock of a file server; the 2 s cover
+volumes that keep times coarsely. After 99 candidates it throws
+`too_many_collisions`.
 
-`writeExport` throws `folder_missing` when `dir` does not exist (it never
-creates it), writes to `.<file>.tmp` in the same folder, renames into place,
-and removes the temp file on failure. The temp name starts with a dot so a
-watching notes app ignores it. The target is therefore either whole or absent.
+A name is free only when nothing is there (`ENOENT` from `lstat`). Any other
+error is thrown, because failing to look does not make a name free. Only a
+regular file is opened: a folder or a link, dangling or not, is stepped past
+and left in place, and a pipe would never answer.
+
+`writeExport` throws `folder_missing` when `dir` does not exist or is not a
+folder (it never creates it); trouble reaching the folder other than that,
+such as a denied permission, is thrown as Node raised it. It refuses a
+`fileName` that holds a folder (`bad_file_name`), so a write cannot land
+outside `dir`. It writes to `.epsilon-export-<random>.tmp` in the same folder,
+sets the modified time, renames into place, and removes the temp file on
+failure. Each write has a temp file of its own. The temp name starts with a
+dot so a watching notes app ignores it. The target is therefore either whole
+or absent.
 
 ### `src/features/export/exportService.js` (new)
 
@@ -258,6 +280,11 @@ Messages returned to the palette:
 - `Choose an export folder in Preferences first`
 - `Export failed: folder not found`
 - `Export failed: too many files with this name`
+- `Export failed: the folder is not answering`
+- `Export failed: no permission to write to the folder`
+- `Export failed: the folder is read-only`
+- `Export failed: the disk is full`
+- `Export failed: <the error's own message>` for anything else
 - `Copy failed: <reason>`
 
 `autoExport` stores its outcome as `exportLastResult`, `{ ok, path, error, at }`,
@@ -326,6 +353,9 @@ the user is in preferences, not at the end of a call.
 | Target file exists and belongs to another note | Next free ` (n)` name. |
 | Target file is ours but was edited | Left alone; next free ` (n)` name. |
 | Write fails midway | Temp file removed, target untouched, failure reported. |
+| Two exports into one folder at once | They run one after the other. The same session ends as one file with the later text; two sessions that share a name get a file each. |
+| Export folder has stopped answering (sleeping network share, iCloud file not downloaded) | The export in flight waits on the volume. Later exports and folder probes for that folder fail after 2 s with "the folder is not answering" and touch no file. Other folders, and the rest of the app, carry on. |
+| Export folder may not be opened or written (macOS privacy permission, read-only volume, full disk) | Reported in words: "no permission to write to the folder", "the folder is read-only", "the disk is full". |
 | Auto-export takes longer than 3 s | `finishSession` stops waiting; the session close and the quit continue. |
 | Stop pressed within 2 s of the last words | The pending turn is flushed and saved before the session ends, so it is in the transcript and in the export. |
 | Summary row missing (short call) | Summary sections are left out; title falls back to `Meeting HH.mm`. |
@@ -376,11 +406,11 @@ All under `test/`, vitest, same `createRequire` style as the existing files.
 | `exportRepositories.test.mjs` (recording fake database) | the two columns are in the schema; `addTranscript` stores milliseconds and whole seconds, falls back to the insert time, and never stores an end before the start; turns are read by turn start; `getLatestListen` asks for the newest listen session of the current user; Ask messages are read by `sent_at, rowid`. The same SQL is run once against a real in-memory SQLite, by hand, with Electron as Node. |
 | `sessionMarkdown.test.mjs` | full fixture (3 turns, 1 Ask pair, summary row) matches an exact expected string; each empty section is omitted with its heading; `includeTranscript: false` drops the transcript; turns order by `started_at_ms` and fall back to `start_at`; offsets switch to `h:mm:ss` at one hour and clamp at zero; a title with `:` and `"` round-trips through `readExportHeader`; the two fixed prompts never appear under follow-ups; an unanswered question renders the placeholder; an answer containing `## x` stays inside the quote; a summary line or follow-up that starts like a heading, quote, list or rule stays inside its bullet; a question with `*` or a trailing `\` stays bold; time zones that are not whole hours; 200,000 turns do not overflow the stack; a header saved with CRLF is read |
 | `sessionMarkdown.test.mjs` (names) | placeholder title falls back to topic, then to `Meeting HH.mm`; every forbidden character becomes a space; 80-character cut lands on a word boundary and never inside a character; the title stays within 200 bytes; zero-width and bidirectional override characters are dropped; empty input returns `Meeting` |
-| `exportFiles.test.mjs` (temp dir) | new file is written and no `.tmp` file remains; a foreign file with the same name yields ` (2)`; our own untouched file is overwritten in place; our own edited file is kept and ` (2)` is written; a missing folder throws `folder_missing` and creates nothing; a write that fails midway leaves neither a temp file nor a target; our own export is still recognised when its front matter runs past 2 KB |
+| `exportFiles.test.mjs` (temp dir) | new file is written and no `.tmp` file remains; a foreign file with the same name yields ` (2)`; our own untouched file is overwritten in place; our own edited file is kept and ` (2)` is written; a missing folder throws `folder_missing` and creates nothing; a write that fails midway leaves neither a temp file nor a target; our own export is still recognised when its front matter runs past 2 KB; an export's modified time is its export time; a modified time 2000 ms away from it counts as untouched and 2001 ms as edited, both ways; a link is stepped past and left in place; two exports at once of one session end as one whole file, and of two sessions as a whole file each; the folder is usable after a failed export; after a call that never returns, the next export and probe fail with `folder_busy` after 2 s without touching the folder, and another folder still works; an error other than "not found" does not make a name free; a half-written temp file is removed; a denied folder is not reported as missing; a name that holds a folder is refused |
 | `shortcutActions.test.mjs` | palette commands appear in `paletteItems` with an empty accelerator; they are absent from `defaultKeybinds` and `shortcutRows`; ids are unique across both lists |
 | `shortcutsRunAction.test.mjs` | each command calls the export service with the live session id (or `null`) and `runAction` returns its result; a handler that returns nothing still yields `{ success: true }`; an unknown id and a throwing handler yield `{ success: false, error }` |
 | `paletteFeedback.test.mjs`, `exportCopy.test.mjs` | the palette line and the "Last export" line for success, failure and missing data |
-| `exportService.test.mjs` (stubbed `electron` and repositories) | no listen session returns the "no session" message; an empty session returns the "empty" message; no folder returns the "choose a folder" message; `autoExport` is a no-op when the setting is off; a write failure is recorded in `exportLastResult` and does not throw |
+| `exportService.test.mjs` (stubbed `electron` and repositories) | no listen session returns the "no session" message; an empty session returns the "empty" message; no folder returns the "choose a folder" message; `autoExport` is a no-op when the setting is off; a write failure is recorded in `exportLastResult` and does not throw; a denied folder, a read-only folder, a full disk and a busy folder are each put into words |
 | `exportSettings.test.mjs` (in-memory store, stubbed dialog) | defaults; one key saved at a time; other keys ignored; a writable folder is saved, a cancelled picker saves nothing, an unwritable folder is reported and the old one kept |
 | `listenServiceFinish.test.mjs` | a turn is saved with the times the STT service reports; closing ends the session, titles it, then exports it; it waits for every turn still being saved; an existing title is kept; `closeSession` still resolves when titling and the export fail, and when the export hangs past 3 s |
 
