@@ -187,9 +187,9 @@ Rules:
 
 - Front matter values are written with `JSON.stringify`, which is valid YAML for strings and numbers, so a title containing `:` or `"` cannot break the block.
 - `date` is the session start in local time with its offset. `duration_minutes` is `max(1, round((lastActivity - start) / 60000))`, where `lastActivity` is the latest turn end (or turn start, for rows without `ended_at_ms`) or Ask message. It does not use `sessions.ended_at`, which is set at the next launch for a session that died with the app.
-- Live summary: one bullet per line of `summaries.tldr`, in stored order. Then the topic as a `###` heading with `bullet_json` under it; the heading is `### Current topic` when the summary text names no topic. The italic line is always present when the section is.
+- Live summary: one bullet per line of `summaries.tldr`, in stored order. A line that starts like a heading, quote, list item or rule gets a backslash in front of that marker, so it stays text inside its bullet; the same goes for `bullet_json` entries and follow-ups. Bold at the start of a line is left alone. Then the topic as a `###` heading with `bullet_json` under it; the heading is `### Current topic` when the summary text names no topic. The italic line is always present when the section is.
 - Suggested follow-ups: entries of `action_json` that start with `❓`, with the prefix removed. The two fixed prompts are dropped.
-- Ask: rows in `sent_at` order. Each `user` row is paired with the next `assistant` row. The answer is quoted with `> ` on every line so headings inside an answer cannot change the outline. A question with no answer gets `> (no answer recorded)`.
+- Ask: rows in `sent_at` order. Each `user` row is paired with the next `assistant` row. The answer is quoted with `> ` on every line so headings inside an answer cannot change the outline. A question with no answer gets `> (no answer recorded)`. The question is printed in bold, so a `*` or `\` in it is escaped; otherwise it would end the bold early. The repository returns rows by `sent_at, rowid`: `sent_at` is in whole seconds, and a question and a quick answer can share one.
 - Transcript: one list item per turn, ordered by `started_at_ms ?? start_at * 1000`, ties kept in input order. Newlines inside a turn become spaces. Left out when `includeTranscript` is false.
 - Offsets are measured from `session.started_at * 1000` and clamped at zero.
 - The output ends with exactly one newline.
@@ -201,8 +201,14 @@ start time.
 **File name.** `YYYY-MM-DD <title>.md`, date from the local session start.
 `sanitizeFileName` normalises to NFC, turns `/ \ : * ? " < > | # ^ [ ]` and
 control characters into spaces (the last four keep Obsidian wikilinks working),
-collapses whitespace, strips leading dots and trailing dots or spaces, cuts at
-80 characters on a word boundary, and returns `Meeting` if nothing is left.
+collapses whitespace, strips leading dots and trailing dots or spaces, and
+returns `Meeting` if nothing is left. It also drops the zero-width space, the
+byte-order mark and the bidirectional override characters, which can make a
+name look empty or read backwards. The title is cut to at most 80 characters
+as a reader counts them (an emoji or an accented letter is one, and is never
+split) and at most 200 UTF-8 bytes, at a word boundary when the part that fits
+has one. 200 bytes leaves room for the date, ` (99)`, `.md` and a temp-file
+affix inside the 255 bytes most volumes allow for a file name.
 
 ### `src/features/export/exportFiles.js` (new, `fs/promises` and `path` only)
 
@@ -217,7 +223,8 @@ and the 3 s cap in `finishSession` can take effect.
 
 `pickTargetPath` tries `name.md`, then `name (2).md` up to `name (99).md`, and
 returns the first candidate that either does not exist, or is ours and
-untouched. "Ours" means the first 2 KB parse to the same `epsilon_session`.
+untouched. "Ours" means the first 64 KB hold front matter with the same
+`epsilon_session`. That is room for a long title and for properties a notes app adds.
 "Untouched" means the file's mtime is no later than its own `exported_at` plus
 2 s. After 99 candidates it throws `too_many_collisions`.
 
@@ -341,6 +348,7 @@ the user is in preferences, not at the end of a call.
 | `src/features/listen/stt/repositories/sqlite.repository.js` | `addTranscript` writes four time columns; read order |
 | `src/features/common/config/schema.js` | two columns on `transcripts` |
 | `src/features/common/repositories/session/sqlite.repository.js`, `index.js` | `getLatestListen` |
+| `src/features/ask/repositories/sqlite.repository.js` | `getAllAiMessagesBySessionId` orders by `sent_at, rowid` |
 | `src/features/export/sessionMarkdown.js` | new |
 | `src/features/export/exportFiles.js` | new |
 | `src/features/export/exportService.js` | new |
@@ -365,10 +373,10 @@ All under `test/`, vitest, same `createRequire` style as the existing files.
 |---|---|
 | `turnClock.test.mjs` | first `note` sets start and later ones only move the end; `take` clears one speaker and leaves the other; `take` with no `note` returns now for both; `forget` drops a turn, so the next `note` starts a new one |
 | `sttTurnTiming.test.mjs` (stubbed `electron` and provider factory, fake timers) | every update still reaches the listen window; a turn runs from its first update to its last, not to the debounce; a final result with no partial before it still starts the turn, and a final moves its end; the update a flush sends does not start the next turn; closing saves a turn still waiting on the debounce and an interim result that never became final; closing with nothing buffered saves nothing. Then through the real Deepgram and OpenAI handlers, both speakers: a turn runs from its first partial to its final; an empty final takes back its partial without dating the next turn, and finals already buffered are still saved; closing joins buffered finals and a partial with a space; a result that arrives during the close does not reach the next session |
-| `exportRepositories.test.mjs` (recording fake database) | the two columns are in the schema; `addTranscript` stores milliseconds and whole seconds, falls back to the insert time, and never stores an end before the start; turns are read by turn start; `getLatestListen` asks for the newest listen session of the current user. The same SQL is run once against a real in-memory SQLite, by hand, with Electron as Node. |
-| `sessionMarkdown.test.mjs` | full fixture (3 turns, 1 Ask pair, summary row) matches an exact expected string; each empty section is omitted with its heading; `includeTranscript: false` drops the transcript; turns order by `started_at_ms` and fall back to `start_at`; offsets switch to `h:mm:ss` at one hour and clamp at zero; a title with `:` and `"` round-trips through `readExportHeader`; the two fixed prompts never appear under follow-ups; an unanswered question renders the placeholder; an answer containing `## x` stays inside the quote |
-| `sessionMarkdown.test.mjs` (names) | placeholder title falls back to topic, then to `Meeting HH.mm`; every forbidden character becomes a space; 80-character cut lands on a word boundary; empty input returns `Meeting` |
-| `exportFiles.test.mjs` (temp dir) | new file is written and no `.tmp` file remains; a foreign file with the same name yields ` (2)`; our own untouched file is overwritten in place; our own edited file is kept and ` (2)` is written; a missing folder throws `folder_missing` and creates nothing; a write that fails midway leaves neither a temp file nor a target |
+| `exportRepositories.test.mjs` (recording fake database) | the two columns are in the schema; `addTranscript` stores milliseconds and whole seconds, falls back to the insert time, and never stores an end before the start; turns are read by turn start; `getLatestListen` asks for the newest listen session of the current user; Ask messages are read by `sent_at, rowid`. The same SQL is run once against a real in-memory SQLite, by hand, with Electron as Node. |
+| `sessionMarkdown.test.mjs` | full fixture (3 turns, 1 Ask pair, summary row) matches an exact expected string; each empty section is omitted with its heading; `includeTranscript: false` drops the transcript; turns order by `started_at_ms` and fall back to `start_at`; offsets switch to `h:mm:ss` at one hour and clamp at zero; a title with `:` and `"` round-trips through `readExportHeader`; the two fixed prompts never appear under follow-ups; an unanswered question renders the placeholder; an answer containing `## x` stays inside the quote; a summary line or follow-up that starts like a heading, quote, list or rule stays inside its bullet; a question with `*` or a trailing `\` stays bold; time zones that are not whole hours; 200,000 turns do not overflow the stack; a header saved with CRLF is read |
+| `sessionMarkdown.test.mjs` (names) | placeholder title falls back to topic, then to `Meeting HH.mm`; every forbidden character becomes a space; 80-character cut lands on a word boundary and never inside a character; the title stays within 200 bytes; zero-width and bidirectional override characters are dropped; empty input returns `Meeting` |
+| `exportFiles.test.mjs` (temp dir) | new file is written and no `.tmp` file remains; a foreign file with the same name yields ` (2)`; our own untouched file is overwritten in place; our own edited file is kept and ` (2)` is written; a missing folder throws `folder_missing` and creates nothing; a write that fails midway leaves neither a temp file nor a target; our own export is still recognised when its front matter runs past 2 KB |
 | `shortcutActions.test.mjs` | palette commands appear in `paletteItems` with an empty accelerator; they are absent from `defaultKeybinds` and `shortcutRows`; ids are unique across both lists |
 | `shortcutsRunAction.test.mjs` | each command calls the export service with the live session id (or `null`) and `runAction` returns its result; a handler that returns nothing still yields `{ success: true }`; an unknown id and a throwing handler yield `{ success: false, error }` |
 | `paletteFeedback.test.mjs`, `exportCopy.test.mjs` | the palette line and the "Last export" line for success, failure and missing data |

@@ -10,7 +10,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-20-markdown-export-design.md`. Read it first.
 
-**Rehearsed:** On 2026-12-20 every task below was run in order on a copy of the working tree. Each test failed as stated before its change and passed after it; the full suite then passed (41 files, 372 tests) and the renderer built. The "Expected" lines are from that run. If you see something else, the tree has changed since: read before you continue.
+**Rehearsed:** On 2026-12-20 every task below was run in order on a copy of the working tree. Each test failed as stated before its change and passed after it; the full suite then passed (41 files, 383 tests) and the renderer built. The "Expected" lines are from that run. If you see something else, the tree has changed since: read before you continue.
 
 **Conventions for this repo:**
 - Tests are `test/*.test.mjs`, run with `npx vitest run <file>`. They load CommonJS modules with `createRequire` and replace a module by seeding `require.cache` before requiring the module under test (the pattern is in `test/listenServiceCapture.test.mjs`). Vitest runs each file in its own process, so a seeded cache never leaks. Real `electron` and real `better-sqlite3` cannot load under vitest (`better-sqlite3` here is built for Electron's ABI), so tests stub both.
@@ -46,6 +46,7 @@ Modified:
 | `src/features/common/config/schema.js` | `transcripts` gains `started_at_ms` and `ended_at_ms`. |
 | `src/features/listen/stt/repositories/sqlite.repository.js`, `index.js` | `addTranscript` stores the turn times; turns are read back by turn start. |
 | `src/features/common/repositories/session/sqlite.repository.js`, `index.js` | New `getLatestListen`. |
+| `src/features/ask/repositories/sqlite.repository.js` | Ask messages come back in the order they were saved when two share a second. |
 | `src/features/listen/listenService.js` | Passes turn times to the repository; `closeSession` waits for pending turn saves, then titles and auto-exports the session in new `finishSession`. |
 | `src/features/shortcuts/actions.js` | New `PALETTE_COMMANDS`; `paletteItems` lists them after the actions. |
 | `src/features/shortcuts/shortcutsService.js` | Handlers for the two commands; `runAction` returns what a handler reports. |
@@ -67,7 +68,7 @@ Order matters: Task 6 needs the modules from Tasks 3 to 5, Task 7 needs Tasks 2,
 - [ ] **Step 1: Run the suite and write down the totals**
 
 Run: `npx vitest run`
-Expected: every file passes. On 2026-12-20 the totals were `Test Files  30 passed (30)` and `Tests  259 passed (259)`, which includes the user's uncommitted tests. Note your two numbers: Task 13 expects 11 more files and 113 more tests.
+Expected: every file passes. On 2026-12-20 the totals were `Test Files  30 passed (30)` and `Tests  259 passed (259)`, which includes the user's uncommitted tests. Note your two numbers: Task 13 expects 11 more files and 124 more tests.
 
 - [ ] **Step 2: Confirm what is uncommitted under `docs/`**
 
@@ -794,9 +795,10 @@ git commit -m "Listen: time each turn from its first result to its last, and sav
 - Modify: `src/features/listen/stt/repositories/index.js`
 - Modify: `src/features/common/repositories/session/sqlite.repository.js`
 - Modify: `src/features/common/repositories/session/index.js`
+- Modify: `src/features/ask/repositories/sqlite.repository.js`
 - Test: `test/exportRepositories.test.mjs`
 
-There is no migration to write. At startup `sqliteClient.synchronizeSchema()` compares each table with `schema.js` and adds any missing column, so the two new columns appear on the next launch and old rows hold `NULL` in them. The unit test puts a recording fake behind `sqliteClient`; Step 8 then runs the same SQL against a real SQLite.
+There is no migration to write. At startup `sqliteClient.synchronizeSchema()` compares each table with `schema.js` and adds any missing column, so the two new columns appear on the next launch and old rows hold `NULL` in them. The unit test puts a recording fake behind `sqliteClient`; Step 9 then runs the same SQL against a real SQLite.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -823,6 +825,7 @@ stub('../src/features/common/services/authService', { getCurrentUserId: () => 'u
 
 const sttRepository = require('../src/features/listen/stt/repositories');
 const sessionRepository = require('../src/features/common/repositories/session');
+const askRepository = require('../src/features/ask/repositories');
 const LATEST_SCHEMA = require('../src/features/common/config/schema');
 
 /** Column name -> bound value for the last INSERT. */
@@ -887,12 +890,20 @@ describe('sessionRepository.getLatestListen', () => {
         expect(sql).toMatch(/ORDER BY started_at DESC, rowid DESC\s+LIMIT 1/);
     });
 });
+
+describe('askRepository.getAllAiMessagesBySessionId', () => {
+    it('reads messages back in the order they were saved when two share a second', () => {
+        askRepository.getAllAiMessagesBySessionId('s1');
+        expect(calls.at(-1).params).toEqual(['s1']);
+        expect(calls.at(-1).sql).toMatch(/ORDER BY sent_at ASC, rowid ASC/);
+    });
+});
 ```
 
 - [ ] **Step 2: Run the test to verify it fails**
 
 Run: `npx vitest run test/exportRepositories.test.mjs`
-Expected: FAIL, `Tests  6 failed (6)`. The errors include `expected [ Array(9) ] to include 'started_at_ms'` and `sessionRepository.getLatestListen is not a function`.
+Expected: FAIL, `Tests  7 failed (7)`. The errors include `expected [ Array(9) ] to include 'started_at_ms'` and `sessionRepository.getLatestListen is not a function`.
 
 - [ ] **Step 3: Add the two columns to the schema**
 
@@ -1024,12 +1035,29 @@ Replace with:
     getLatestListen: () => sqliteRepository.getLatestListen(uid()),
 ```
 
-- [ ] **Step 7: Run the test to verify it passes**
+- [ ] **Step 7: Read Ask messages back in the order they were saved**
+
+`ai_messages.sent_at` is in whole seconds, and the query orders by it alone. A question and a quick answer can share a second, and the export pairs each question with the answer that follows it, so their order must not be left to chance.
+
+In `src/features/ask/repositories/sqlite.repository.js`, find:
+
+```js
+    const query = "SELECT * FROM ai_messages WHERE session_id = ? ORDER BY sent_at ASC";
+```
+
+Replace with:
+
+```js
+    // sent_at is in whole seconds. rowid keeps a question ahead of an answer saved in the same second.
+    const query = "SELECT * FROM ai_messages WHERE session_id = ? ORDER BY sent_at ASC, rowid ASC";
+```
+
+- [ ] **Step 8: Run the test to verify it passes**
 
 Run: `npx vitest run test/exportRepositories.test.mjs`
-Expected: PASS, `Tests  6 passed (6)`
+Expected: PASS, `Tests  7 passed (7)`
 
-- [ ] **Step 8: Check the SQL against a real SQLite**
+- [ ] **Step 9: Check the SQL against a real SQLite**
 
 This uses Electron as a plain Node runtime, because `better-sqlite3` in this repository is built for Electron. It creates an in-memory database, so it reads and writes nothing of the user's. Run from the repository root:
 
@@ -1083,10 +1111,10 @@ latest listen for nobody: undefined
 
 Line 1 is a row from before the change: it sorts by its `start_at`. Lines 2 and 3 come back in spoken order although they were saved in the other order. Line 4 shows an epoch time in milliseconds stored and read back whole.
 
-- [ ] **Step 9: Commit**
+- [ ] **Step 10: Commit**
 
 ```bash
-git add src/features/common/config/schema.js src/features/listen/stt/repositories/sqlite.repository.js src/features/listen/stt/repositories/index.js src/features/common/repositories/session/sqlite.repository.js src/features/common/repositories/session/index.js test/exportRepositories.test.mjs
+git add src/features/common/config/schema.js src/features/listen/stt/repositories/sqlite.repository.js src/features/listen/stt/repositories/index.js src/features/common/repositories/session/sqlite.repository.js src/features/common/repositories/session/index.js src/features/ask/repositories/sqlite.repository.js test/exportRepositories.test.mjs
 git commit -m "Transcripts: store each turn's start and end in milliseconds and read turns in spoken order" -m "Also adds sessionRepository.getLatestListen, which the export commands use when no session is live." -m "Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>"
 ```
 
@@ -1368,6 +1396,59 @@ describe('readExportHeader', () => {
         expect(readExportHeader('---\nepsilon_session: "abc"\n---\n')).toEqual({ sessionId: 'abc', exportedAtMs: null });
     });
 });
+
+describe('text that could break the document', () => {
+    const render = parts => renderSessionMarkdown({ session: session(), ...parts }, OPTIONS);
+
+    it('keeps a summary line that starts like a heading, quote, list or rule inside its bullet', () => {
+        const markdown = render({ summary: summary({ tldr: '# head\n- item\n> quote\n1. first\n---\n**Bold** stays', bullet_json: '[]', action_json: '[]' }) });
+        expect(markdown).toContain('- \\# head\n- \\- item\n- \\> quote\n- 1\\. first\n- \\---\n- **Bold** stays\n');
+    });
+
+    it('keeps a follow-up that starts with a list marker inside its bullet', () => {
+        const markdown = render({ summary: summary({ action_json: JSON.stringify(['❓ - is this a list?']) }) });
+        expect(markdown).toContain('## Suggested follow-ups\n\n- \\- is this a list?\n');
+    });
+
+    it('keeps a question bold when it holds stars or ends in a backslash', () => {
+        const markdown = render({ aiMessages: [{ role: 'user', content: 'what does **kwargs do in C:\\', sent_at: START + 5 }] });
+        expect(markdown).toContain('**[00:05] what does \\*\\*kwargs do in C:\\\\**\n');
+    });
+
+    it('prints time zones that are not whole hours', () => {
+        expect(renderSessionMarkdown({ session: session() }, { ...OPTIONS, utcOffsetMinutes: 330 })).toContain('date: "2026-12-21T00:32:11+05:30"');
+        expect(renderSessionMarkdown({ session: session() }, { ...OPTIONS, utcOffsetMinutes: -570 })).toContain('date: "2026-12-20T09:32:11-09:30"');
+    });
+
+    it('measures a very long session without running out of stack', () => {
+        const transcripts = Array.from({ length: 200_000 }, (_, i) => turn('Me', 'x', i));
+        expect(() => renderSessionMarkdown({ session: session(), transcripts }, { ...OPTIONS, includeTranscript: false })).not.toThrow();
+    });
+});
+
+describe('file name limits', () => {
+    it('never cuts inside a character', () => {
+        expect(sanitizeFileName('a'.repeat(79) + '👍🏽' + 'b'.repeat(5))).toBe('a'.repeat(79) + '👍🏽');
+    });
+
+    it('stays within 200 bytes, which leaves room for the date and a suffix in a 255-byte file name', () => {
+        const name = sanitizeFileName('会'.repeat(100));
+        expect(name).toBe('会'.repeat(66));
+        expect(new TextEncoder().encode(name).length).toBeLessThanOrEqual(200);
+    });
+
+    it('drops characters that hide a name or make it read backwards', () => {
+        expect(sanitizeFileName('\u200b\u200b')).toBe('Meeting');
+        expect(sanitizeFileName('plan\u202e txt')).toBe('plan txt');
+    });
+});
+
+describe('readExportHeader and line endings', () => {
+    it('reads a header saved with CRLF line endings', () => {
+        const text = '---\r\nepsilon_session: "s1"\r\nexported_at: "2026-12-20T14:50:03-05:00"\r\n---\r\n\r\n# Title\r\n';
+        expect(readExportHeader(text)).toEqual({ sessionId: 's1', exportedAtMs: Date.UTC(2026, 11, 20, 19, 50, 3) });
+    });
+});
 ```
 
 - [ ] **Step 2: Run the test to verify it fails**
@@ -1398,10 +1479,26 @@ Expected: FAIL with `Error: Cannot find module '../src/features/export/sessionMa
 
 const PLACEHOLDER_TITLE = /^Session @ /;
 const FOLLOW_UP_PREFIX = '❓';
+// A title in a file name: at most this many characters as a reader counts them...
 const MAX_TITLE_LENGTH = 80;
+// ...and this many bytes. Most volumes allow 255 for a whole file name, which
+// also has to hold the date, " (99)", ".md" and the affixes of a temp file.
+const MAX_TITLE_BYTES = 200;
+const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+const UTF8 = new TextEncoder();
+// Zero-width space, byte-order mark and the bidirectional overrides. They can
+// make a file name look empty or read backwards. The zero-width joiners stay:
+// emoji and several scripts need them.
+const INVISIBLE = /[\u200b\u202a-\u202e\u2066-\u2069\ufeff]/g;
+// What would start a heading, quote, list or rule if a line began with it.
+const BLOCK_START = /^(?:#{1,6}(?=\s|$)|>|[-+*](?=\s|$)|(?:[-*_]\s*){3,}$)/;
 
 const pad2 = n => String(n).padStart(2, '0');
 const oneLine = text => String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
+/** One line that stays inside its `- ` list item: a leading block marker is escaped. */
+const listItem = text => oneLine(text).replace(BLOCK_START, '\\$&').replace(/^(\d{1,9})([.)])(?=\s|$)/, '$1\\$2');
+/** One line that stays inside `**…**`: a star or a backslash of its own would end the bold early. */
+const insideBold = text => oneLine(text).replace(/[\\*]/g, '\\$&');
 
 /** True for an empty title or the `Session @ <time>` one a new session is created with. */
 function isPlaceholderTitle(title) {
@@ -1463,20 +1560,41 @@ function displayTitle(session, summary, options = {}) {
     return `Meeting ${pad2(p.hour)}.${pad2(p.minute)}`;
 }
 
-/** Safe on macOS, Windows and inside an Obsidian wikilink. Never empty. */
+/**
+ * The start of `name` that fits both limits. It never splits what a reader
+ * sees as one character (an emoji, a letter with its accent), and it ends at
+ * a word boundary when the part that fits has one.
+ */
+function fitTitle(name) {
+    const kept = [];
+    let bytes = 0;
+    for (const { segment } of GRAPHEMES.segment(name)) {
+        const size = UTF8.encode(segment).length;
+        if (kept.length === MAX_TITLE_LENGTH || bytes + size > MAX_TITLE_BYTES) {
+            // `segment` is the first character that does not fit.
+            const lastSpace = segment === ' ' ? kept.length : kept.lastIndexOf(' ');
+            return kept.slice(0, lastSpace > 0 ? lastSpace : kept.length).join('').replace(/[.\s]+$/, '');
+        }
+        kept.push(segment);
+        bytes += size;
+    }
+    return name;
+}
+
+/**
+ * Safe on macOS, Windows and inside an Obsidian wikilink. Never empty.
+ * Not a whole file name on its own: `CON` and `NUL` are reserved on Windows,
+ * and `exportFileName` keeps clear of them by putting the date in front.
+ */
 function sanitizeFileName(text) {
-    let name = String(text || '')
+    const name = String(text || '')
         .normalize('NFC')
+        .replace(INVISIBLE, '')
         .replace(/[/\\:*?"<>|#^[\]\u0000-\u001f\u007f]/g, ' ')
         .replace(/\s+/g, ' ')
         .replace(/^[.\s]+/, '')
         .replace(/[.\s]+$/, '');
-    if (name.length > MAX_TITLE_LENGTH) {
-        const cut = name.slice(0, MAX_TITLE_LENGTH + 1);
-        const lastSpace = cut.lastIndexOf(' ');
-        name = (lastSpace > 0 ? cut.slice(0, lastSpace) : cut.slice(0, MAX_TITLE_LENGTH)).replace(/[.\s]+$/, '');
-    }
-    return name || 'Meeting';
+    return fitTitle(name) || 'Meeting';
 }
 
 /** `YYYY-MM-DD <title>.md`, dated by the local session start. */
@@ -1526,8 +1644,8 @@ function frontMatter(session, title, startMs, lastActivityMs, now, utcOffsetMinu
 
 function summarySection(summary) {
     if (!summary) return null;
-    const overview = String(summary.tldr || '').split('\n').map(oneLine).filter(Boolean);
-    const bullets = parseList(summary.bullet_json).map(oneLine).filter(Boolean);
+    const overview = String(summary.tldr || '').split('\n').map(listItem).filter(Boolean);
+    const bullets = parseList(summary.bullet_json).map(listItem).filter(Boolean);
     if (!overview.length && !bullets.length) return null;
     const lines = ['## Live summary', '', '_Rolling summary, weighted to the end of the call._'];
     if (overview.length) lines.push('', ...overview.map(point => `- ${point}`));
@@ -1540,7 +1658,7 @@ function summarySection(summary) {
 function followUpsSection(summary) {
     const questions = parseList(summary && summary.action_json)
         .filter(item => item.startsWith(FOLLOW_UP_PREFIX))
-        .map(item => oneLine(item.slice(FOLLOW_UP_PREFIX.length)))
+        .map(item => listItem(item.slice(FOLLOW_UP_PREFIX.length)))
         .filter(Boolean);
     if (!questions.length) return null;
     return ['## Suggested follow-ups', '', ...questions.map(q => `- ${q}`)].join('\n');
@@ -1566,7 +1684,7 @@ function askSection(aiMessages, startMs) {
     const blocks = pairs.map(pair => {
         const answer = String(pair.answer || '').trim() || '(no answer recorded)';
         const quoted = answer.split(/\r?\n/).map(line => (line ? `> ${line}` : '>')).join('\n');
-        return `**[${formatOffset(pair.atMs - startMs)}] ${oneLine(pair.question)}**\n\n${quoted}`;
+        return `**[${formatOffset(pair.atMs - startMs)}] ${insideBold(pair.question)}**\n\n${quoted}`;
     });
     return ['## Ask', ...blocks].join('\n\n');
 }
@@ -1595,11 +1713,9 @@ function renderSessionMarkdown(parts, options = {}) {
     const now = options.now || new Date();
 
     const startMs = sessionStartMs(session);
-    const lastActivityMs = Math.max(
-        startMs,
-        ...transcripts.map(turnEndMs),
-        ...aiMessages.map(m => (Number(m.sent_at) || 0) * 1000),
-    );
+    // A loop, not Math.max(...times): a long session has more turns than a call takes arguments.
+    const lastActivityMs = [...transcripts.map(turnEndMs), ...aiMessages.map(m => (Number(m.sent_at) || 0) * 1000)]
+        .reduce((latest, ms) => Math.max(latest, ms), startMs);
     const title = displayTitle(session, summary, { utcOffsetMinutes });
 
     const blocks = [
@@ -1628,7 +1744,7 @@ module.exports = {
 - [ ] **Step 4: Run the test to verify it passes**
 
 Run: `npx vitest run test/sessionMarkdown.test.mjs`
-Expected: PASS, `Tests  26 passed (26)`
+Expected: PASS, `Tests  35 passed (35)`
 
 - [ ] **Step 5: Commit**
 
@@ -1756,6 +1872,17 @@ describe('probeFolder', () => {
         await expect(probeFolder(path.join(dir, 'gone'))).rejects.toMatchObject({ code: 'folder_missing' });
     });
 });
+
+describe('a long front matter', () => {
+    it('still recognises its own export when the header runs past the first two kilobytes', async () => {
+        const long = `---\nepsilon_session: "s1"\ntitle: ${JSON.stringify('会'.repeat(700))}\nexported_at: "2026-12-20T19:50:03+00:00"\n---\n\n# Title\n\nbody\n`;
+        fs.writeFileSync(path.join(dir, NAME), long);
+        setModified(path.join(dir, NAME), 0);
+        const result = await writeExport(dir, NAME, doc('s1', 'second export'), 's1');
+        expect(result.path).toBe(path.join(dir, NAME));
+        expect(names()).toEqual([NAME]);
+    });
+});
 ```
 
 - [ ] **Step 2: Run the test to verify it fails**
@@ -1782,7 +1909,9 @@ const fs = require('fs/promises');
 const path = require('path');
 const { readExportHeader } = require('./sessionMarkdown');
 
-const HEADER_BYTES = 2048;
+// Enough of a file to hold its front matter, with a long title and whatever
+// properties a notes app has added to it.
+const HEADER_BYTES = 64 * 1024;
 const EDIT_TOLERANCE_MS = 2000;
 const MAX_CANDIDATES = 99;
 
@@ -1880,7 +2009,7 @@ module.exports = { pickTargetPath, writeExport, probeFolder };
 - [ ] **Step 4: Run the test to verify it passes**
 
 Run: `npx vitest run test/exportFiles.test.mjs`
-Expected: PASS, `Tests  11 passed (11)`
+Expected: PASS, `Tests  12 passed (12)`
 
 - [ ] **Step 5: Commit**
 
@@ -3749,7 +3878,7 @@ git commit -m "Preferences: an Export section for the folder, auto-export and th
 - [ ] **Step 1: Run the full suite**
 
 Run: `npx vitest run`
-Expected: every file passes, with 11 more files and 113 more tests than the baseline from Task 0 (`Test Files  41 passed (41)`, `Tests  372 passed (372)` on 2026-12-20).
+Expected: every file passes, with 11 more files and 124 more tests than the baseline from Task 0 (`Test Files  41 passed (41)`, `Tests  383 passed (383)` on 2026-12-20).
 
 - [ ] **Step 2: Build the renderer**
 
@@ -3824,7 +3953,7 @@ git commit -m "Spec: Markdown export as built" -m "Co-Authored-By: Claude Fable 
 | 3 | Auto-export off writes nothing | `exportService.test.mjs`, `exportSettings.test.mjs` (off by default) | item 7 |
 | 4 | Copy puts the document on the clipboard and the palette says so | `exportService.test.mjs`, `shortcutsRunAction.test.mjs`, `paletteFeedback.test.mjs` | item 4 |
 | 5 | Export twice leaves one file; an edited file is kept | `exportFiles.test.mjs` | item 5 |
-| 6 | New rows have `started_at_ms <= ended_at_ms` | `turnClock.test.mjs`, `sttTurnTiming.test.mjs`, `exportRepositories.test.mjs`, Task 3 Step 8 | item 3 |
+| 6 | New rows have `started_at_ms <= ended_at_ms` | `turnClock.test.mjs`, `sttTurnTiming.test.mjs`, `exportRepositories.test.mjs`, Task 3 Step 9 | item 3 |
 | 7 | A session with a summary gets a real title | `listenServiceFinish.test.mjs` | item 3 |
 | 8 | `npm test` passes, shortcut tests unchanged | Task 8 Step 5, Task 13 Step 1 | |
 | 9 | A sentence finished just before Stop is saved and exported | `sttTurnTiming.test.mjs`, `listenServiceFinish.test.mjs` | item 3 |
