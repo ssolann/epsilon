@@ -10,7 +10,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-20-markdown-export-design.md`. Read it first.
 
-**Rehearsed:** On 2026-12-20 every task below was run in order on a copy of the working tree. Each test failed as stated before its change and passed after it; the full suite then passed (42 files, 417 tests) and the renderer built. The "Expected" lines are from that run. If you see something else, the tree has changed since: read before you continue.
+**Rehearsed:** On 2026-12-20 every task below was run in order on a copy of the working tree. Each test failed as stated before its change and passed after it; the full suite then passed (42 files, 419 tests) and the renderer built. The "Expected" lines are from that run. If you see something else, the tree has changed since: read before you continue.
 
 **Conventions for this repo:**
 - Tests are `test/*.test.mjs`, run with `npx vitest run <file>`. They load CommonJS modules with `createRequire` and replace a module by seeding `require.cache` before requiring the module under test (the pattern is in `test/listenServiceCapture.test.mjs`). Vitest runs each file in its own process, so a seeded cache never leaks. Real `electron` and real `better-sqlite3` cannot load under vitest (`better-sqlite3` here is built for Electron's ABI), so tests stub both.
@@ -50,7 +50,7 @@ Modified:
 | `src/features/listen/listenService.js` | Passes turn times to the repository; a turn is saved to the session it was said in; `closeSession` waits for pending turn saves, then titles and auto-exports the session in new `finishSession`. |
 | `src/features/listen/summary/summaryService.js` | A summary is saved to the session its analysis was started for, and the save is awaited; a summary that arrives after another session began goes no further. |
 | `src/features/shortcuts/actions.js` | New `PALETTE_COMMANDS`; `paletteItems` lists them after the actions. |
-| `src/features/shortcuts/shortcutsService.js` | Handlers for the two commands; `runAction` returns what a handler reports. |
+| `src/features/shortcuts/shortcutsService.js` | Handlers for the two commands in new `getCommandHandler`, apart from the handlers that get global shortcuts; `runAction` returns what a handler reports. |
 | `src/ui/palette/PaletteView.js` | Shows a command's result for 1.2 s before closing. |
 | `src/features/settings/settingsService.js` | Three export defaults; `getExportSettings`, `setExportSettings`, `chooseExportFolder`. |
 | `src/bridge/featureBridge.js`, `src/preload.js` | Three IPC channels under `window.api.preferences`. |
@@ -3347,7 +3347,7 @@ git commit -m "Listen: when a session closes, save pending turns, title it from 
 - Modify: `src/features/shortcuts/actions.js` (has the user's uncommitted edits)
 - Modify: `test/shortcutActions.test.mjs` (has the user's uncommitted edits)
 
-Every row in `ACTIONS` must have a `Cmd+`/`Ctrl+` default and gets a global shortcut, which takes that key from every other app. The export commands do not deserve a global key, so they go in a separate list that only the palette reads. `defaultKeybinds` and `shortcutRows` read `ACTIONS` and therefore never see them.
+Every row in `ACTIONS` must have a `Cmd+`/`Ctrl+` default and gets a global shortcut, which takes that key from every other app. The export commands do not deserve a global key, so they go in a separate list that only the palette reads. `defaultKeybinds` and `shortcutRows` read `ACTIONS` and therefore never see them. Task 9 keeps their handlers away from global shortcut registration.
 
 - [ ] **Step 1: Snapshot both files before touching them**
 
@@ -3367,17 +3367,17 @@ Add this to the end of `test/shortcutActions.test.mjs`, after a blank line. It u
 describe('palette-only commands', () => {
     const { PALETTE_COMMANDS, shortcutRows } = require('../src/features/shortcuts/actions');
 
-    it('are listed in the palette after the actions, with no accelerator', () => {
-        const items = paletteItems({ copySessionMarkdown: 'Cmd+Shift+M' });
-        const ids = items.map(i => i.id);
-        expect(ids.slice(-2)).toEqual(['copySessionMarkdown', 'exportSession']);
-        expect(items.find(i => i.id === 'copySessionMarkdown')).toEqual({
-            id: 'copySessionMarkdown', label: 'Copy session as Markdown', accelerator: '', feedback: true,
-        });
-        expect(items.find(i => i.id === 'exportSession').feedback).toBe(true);
+    it('are listed in the palette after every action, with no accelerator', () => {
+        // A keybind stored under a command's id must not show up as its accelerator.
+        const items = paletteItems({ copySessionMarkdown: 'Cmd+Shift+M', exportSession: 'Cmd+Shift+E' });
+        expect(items.slice(0, -2).map(i => i.id)).toEqual(ACTIONS.filter(a => a.inPalette !== false).map(a => a.id));
+        expect(items.slice(-2)).toEqual([
+            { id: 'copySessionMarkdown', label: 'Copy session as Markdown', accelerator: '', feedback: true },
+            { id: 'exportSession', label: 'Export session to folder', accelerator: '', feedback: true },
+        ]);
     });
 
-    it('get no global shortcut and no row in the shortcut editor', () => {
+    it('have no default keybind and no row in the shortcut editor', () => {
         for (const platform of ['darwin', 'win32']) {
             const defaults = defaultKeybinds(platform);
             const rows = shortcutRows({}, platform).map(r => r.id);
@@ -3410,6 +3410,19 @@ Expected: FAIL with 4 failed tests, all under `palette-only commands`, one of th
 In `src/features/shortcuts/actions.js`, find:
 
 ```js
+ * this table so they can never drift apart.
+```
+
+Replace with:
+
+```js
+ * this table so they can never drift apart. The palette also lists
+ * PALETTE_COMMANDS, below, which have no shortcut.
+```
+
+In `src/features/shortcuts/actions.js`, find:
+
+```js
 function platformKey(platform) {
 ```
 
@@ -3417,8 +3430,9 @@ Replace with:
 
 ```js
 /**
- * Commands that exist only in the palette. They have no accelerator, so they
- * register no global shortcut and do not appear in the shortcut editor.
+ * Commands that exist only in the palette. They are not rows of ACTIONS: they
+ * have no default keybind and no row in the shortcut editor, and
+ * shortcutsService never registers a global shortcut for one.
  * `feedback: true` keeps the palette open to show what the command did.
  *
  * @typedef {object} PaletteCommand
@@ -3439,6 +3453,11 @@ function platformKey(platform) {
 In `src/features/shortcuts/actions.js`, find:
 
 ```js
+ * Rows for the palette: table order, palette-visible actions only, with the
+ * accelerator the user currently has bound (falling back to nothing).
+ * @param {Record<string,string>} keybinds  id -> accelerator
+ */
+function paletteItems(keybinds = {}) {
     return ACTIONS
         .filter(a => a.inPalette !== false)
         .map(a => ({ id: a.id, label: a.label, accelerator: keybinds[a.id] || '' }));
@@ -3447,6 +3466,13 @@ In `src/features/shortcuts/actions.js`, find:
 Replace with:
 
 ```js
+ * Rows for the palette: the palette-visible actions in table order, each with
+ * the accelerator the user currently has bound (falling back to nothing), then
+ * the palette-only commands, which never have one.
+ * @param {Record<string,string>} keybinds  id -> accelerator
+ * @returns {{ id: string, label: string, accelerator: string, feedback?: boolean }[]}
+ */
+function paletteItems(keybinds = {}) {
     const actions = ACTIONS
         .filter(a => a.inPalette !== false)
         .map(a => ({ id: a.id, label: a.label, accelerator: keybinds[a.id] || '' }));
@@ -3503,6 +3529,8 @@ Expected: both files still show ` M`. What remains unstaged is the user's own wo
 
 `runAction(id)` is what the palette calls over IPC. Today it discards whatever the handler returns and answers `{ success: true }`. The two new handlers return `{ success, message }` from `exportService`, and `runAction` now hands that back so the palette can show it. `exportService` and `listenService` are required inside the handlers: `shortcutsService` is loaded while `windowManager` is still loading, before either of them can load.
 
+The handlers go in a new method, `getCommandHandler`, not in `getActionHandler`. `registerShortcuts` walks every keybind in the store and registers a global shortcut for each id that `getActionHandler` knows. A keybind stored under a command's id (a hand edit, or a version of the app that bound it) would otherwise take that key from every other app, with no row in the shortcut editor to see or clear it.
+
 - [ ] **Step 1: Snapshot the file before touching it**
 
 ```bash
@@ -3516,7 +3544,8 @@ cp src/features/shortcuts/shortcutsService.js "$SNAP/shortcutsService.js.before"
 // test/shortcutsRunAction.test.mjs
 // shortcutsService loads electron, its repository and the ask service at
 // require time, and requires the export and listen services when a palette
-// command runs. All are seeded into the CJS cache first.
+// command runs. All are seeded into the CJS cache first. The actions table is
+// the real one.
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
@@ -3526,23 +3555,28 @@ const stub = (name, exports) => {
     require.cache[id] = { id, filename: id, loaded: true, exports };
 };
 
+const globalShortcut = { register: vi.fn(() => true), unregisterAll: vi.fn(), isRegistered: vi.fn(() => true) };
+const shortcutsRepository = { getAllKeybinds: vi.fn(async () => []), upsertKeybinds: vi.fn(async () => {}) };
 const askService = { startNewChat: vi.fn(async () => {}) };
 const exportService = { copyCurrentSession: vi.fn(), exportCurrentSession: vi.fn() };
 const listenService = { currentSessionId: 'live-1' };
 
-stub('electron', { globalShortcut: { register() {}, unregisterAll() {} }, screen: { getAllDisplays: () => [] } });
-stub('../src/features/shortcuts/repositories', { getAllKeybinds: async () => [], upsertKeybinds: async () => {} });
+stub('electron', { globalShortcut, screen: { getAllDisplays: () => [] } });
+stub('../src/features/shortcuts/repositories', shortcutsRepository);
 stub('../src/features/ask/askService', askService);
 stub('../src/features/export/exportService', exportService);
 stub('../src/features/listen/listenService', listenService);
 
 const shortcutsService = require('../src/features/shortcuts/shortcutsService');
+const { defaultKeybinds } = require('../src/features/shortcuts/actions');
 
 beforeEach(() => {
     vi.clearAllMocks();
+    vi.spyOn(console, 'log').mockImplementation(() => {});
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     vi.spyOn(console, 'error').mockImplementation(() => {});
     listenService.currentSessionId = 'live-1';
+    shortcutsService.windowPool = null;
 });
 
 describe('shortcutsService.runAction', () => {
@@ -3570,45 +3604,80 @@ describe('shortcutsService.runAction', () => {
         expect(await shortcutsService.runAction('copySessionMarkdown')).toEqual({ success: false, error: 'boom' });
     });
 });
+
+describe('shortcutsService: a palette-only command and global shortcuts', () => {
+    it('has no action handler, which is what registration goes by', () => {
+        expect(shortcutsService.getActionHandler('copySessionMarkdown')).toBeNull();
+        expect(shortcutsService.getActionHandler('exportSession')).toBeNull();
+        expect(shortcutsService.getActionHandler('newChat')).toBeTypeOf('function');
+    });
+
+    it('gets no global shortcut, even when a keybind is stored under its id', async () => {
+        // Rows like these can only come from a hand edit or another version of the app.
+        shortcutsRepository.getAllKeybinds.mockResolvedValueOnce([
+            { action: 'copySessionMarkdown', accelerator: 'Ctrl+Alt+Shift+F11' },
+            { action: 'exportSession', accelerator: 'Ctrl+Alt+Shift+F12' },
+        ]);
+        const header = { isDestroyed: () => false, isVisible: () => true, webContents: { send() {} } };
+        shortcutsService.windowPool = new Map([['header', header]]);
+
+        await shortcutsService.registerShortcuts();
+
+        const registered = globalShortcut.register.mock.calls.map(([accelerator]) => accelerator);
+        expect(registered).toContain(defaultKeybinds(process.platform).newChat);
+        expect(registered).not.toContain('Ctrl+Alt+Shift+F11');
+        expect(registered).not.toContain('Ctrl+Alt+Shift+F12');
+    });
+});
 ```
 
 - [ ] **Step 3: Run the test to verify it fails**
 
 Run: `npx vitest run test/shortcutsRunAction.test.mjs`
-Expected: FAIL, `Tests  3 failed | 1 passed (4)`
+Expected: FAIL, `Tests  3 failed | 3 passed (6)`. The two tests under `a palette-only command and global shortcuts` pass already: no handler exists yet. They are there to fail if the handlers are ever added to `getActionHandler`.
 
 - [ ] **Step 4: Add the two handlers and return their result**
 
 In `src/features/shortcuts/shortcutsService.js`, find:
 
 ```js
-            case 'nextResponse':
-                callback = () => sendToRenderer('navigate-next-response');
-                break;
+    /** Run an action by id (used by the command palette). */
+    async runAction(id) {
+        const handler = this.getActionHandler(id);
 ```
 
 Replace with:
 
 ```js
-            case 'nextResponse':
-                callback = () => sendToRenderer('navigate-next-response');
-                break;
-            // Palette-only commands. Both services are required here, not at the
-            // top, like settingsService above: they load after this module.
+    /**
+     * Returns the closure for a palette-only command, or null. These are kept
+     * out of getActionHandler on purpose: registerShortcuts gives a global
+     * shortcut to every stored keybind that getActionHandler knows, and a
+     * palette-only command must never get one. Both services are required
+     * here, not at the top: they load after this module.
+     */
+    getCommandHandler(id) {
+        switch (id) {
             case 'copySessionMarkdown':
-                callback = () => {
+                return () => {
                     const exportService = require('../export/exportService');
                     const listenService = require('../listen/listenService');
                     return exportService.copyCurrentSession(listenService.currentSessionId);
                 };
-                break;
             case 'exportSession':
-                callback = () => {
+                return () => {
                     const exportService = require('../export/exportService');
                     const listenService = require('../listen/listenService');
                     return exportService.exportCurrentSession(listenService.currentSessionId);
                 };
-                break;
+            default:
+                return null;
+        }
+    }
+
+    /** Run an action or a palette-only command by id (used by the command palette). */
+    async runAction(id) {
+        const handler = this.getActionHandler(id) || this.getCommandHandler(id);
 ```
 
 In `src/features/shortcuts/shortcutsService.js`, find:
@@ -3630,7 +3699,7 @@ Replace with:
 - [ ] **Step 5: Run the test to verify it passes**
 
 Run: `npx vitest run test/shortcutsRunAction.test.mjs`
-Expected: PASS, `Tests  4 passed (4)`
+Expected: PASS, `Tests  6 passed (6)`
 
 - [ ] **Step 6: Stage only this task's lines, check, commit**
 
@@ -4469,7 +4538,7 @@ git commit -m "Preferences: an Export section for the folder, auto-export and th
 - [ ] **Step 1: Run the full suite**
 
 Run: `npx vitest run`
-Expected: every file passes, with 12 more files and 158 more tests than the baseline from Task 0 (`Test Files  42 passed (42)`, `Tests  417 passed (417)` on 2026-12-20).
+Expected: every file passes, with 12 more files and 160 more tests than the baseline from Task 0 (`Test Files  42 passed (42)`, `Tests  419 passed (419)` on 2026-12-20).
 
 - [ ] **Step 2: Build the renderer**
 
