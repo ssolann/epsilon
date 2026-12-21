@@ -2380,7 +2380,7 @@ describe('exportCurrentSession', () => {
         ['EACCES', 'no permission to write to the folder'],
         ['EROFS', 'the folder is read-only'],
         ['ENOSPC', 'the disk is full'],
-        ['folder_busy', 'the folder is not answering'],
+        ['folder_busy', 'the folder is still busy'],
     ])('puts a %s failure into words', async (code, words) => {
         vi.spyOn(require('fs/promises'), 'stat').mockRejectedValueOnce(Object.assign(new Error(`${code}: simulated`), { code }));
         expect(await exportService.exportCurrentSession('s1')).toEqual({ success: false, message: `Export failed: ${words}` });
@@ -2462,7 +2462,8 @@ const MESSAGES = {
 // What went wrong, by the code on the error: the file writer's own codes, then Node's.
 const FAILURES = new Map([
     ['folder_missing', 'folder not found'],
-    ['folder_busy', 'the folder is not answering'],
+    // Earlier work on the folder has not ended: a slow volume, or one that has stopped answering.
+    ['folder_busy', 'the folder is still busy'],
     ['too_many_collisions', 'too many files with this name'],
     ['ENOENT', 'folder not found'],
     ['ENOTDIR', 'folder not found'],

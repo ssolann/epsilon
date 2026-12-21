@@ -280,7 +280,7 @@ Messages returned to the palette:
 - `Choose an export folder in Preferences first`
 - `Export failed: folder not found`
 - `Export failed: too many files with this name`
-- `Export failed: the folder is not answering`
+- `Export failed: the folder is still busy`
 - `Export failed: no permission to write to the folder`
 - `Export failed: the folder is read-only`
 - `Export failed: the disk is full`
@@ -354,7 +354,7 @@ the user is in preferences, not at the end of a call.
 | Target file is ours but was edited | Left alone; next free ` (n)` name. |
 | Write fails midway | Temp file removed, target untouched, failure reported. |
 | Two exports into one folder at once | They run one after the other. The same session ends as one file with the later text; two sessions that share a name get a file each. |
-| Export folder has stopped answering (sleeping network share, iCloud file not downloaded) | The export in flight waits on the volume. Later exports and folder probes for that folder fail after 2 s with "the folder is not answering" and touch no file. Other folders, and the rest of the app, carry on. |
+| Export folder has stopped answering (sleeping network share, iCloud file not downloaded) | The export in flight waits on the volume. Later exports and folder probes for that folder fail after 2 s with "the folder is still busy" and touch no file. A slow but working folder gives the same message to an export that waited 2 s behind another. Other folders, and the rest of the app, carry on. |
 | Export folder may not be opened or written (macOS privacy permission, read-only volume, full disk) | Reported in words: "no permission to write to the folder", "the folder is read-only", "the disk is full". |
 | Auto-export takes longer than 3 s | `finishSession` stops waiting; the session close and the quit continue. |
 | Stop pressed within 2 s of the last words | The pending turn is flushed and saved before the session ends, so it is in the transcript and in the export. |
