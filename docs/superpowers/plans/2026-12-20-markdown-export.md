@@ -10,7 +10,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-20-markdown-export-design.md`. Read it first.
 
-**Rehearsed:** On 2026-12-20 every task below was run in order on a copy of the working tree. Each test failed as stated before its change and passed after it; the full suite then passed (42 files, 425 tests) and the renderer built. The "Expected" lines are from that run. If you see something else, the tree has changed since: read before you continue.
+**Rehearsed:** On 2026-12-20 every task below was run in order on a copy of the working tree. Each test failed as stated before its change and passed after it; the full suite then passed (42 files, 429 tests) and the renderer built. The "Expected" lines are from that run. If you see something else, the tree has changed since: read before you continue.
 
 **Conventions for this repo:**
 - Tests are `test/*.test.mjs`, run with `npx vitest run <file>`. They load CommonJS modules with `createRequire` and replace a module by seeding `require.cache` before requiring the module under test (the pattern is in `test/listenServiceCapture.test.mjs`). Vitest runs each file in its own process, so a seeded cache never leaks. Real `electron` and real `better-sqlite3` cannot load under vitest (`better-sqlite3` here is built for Electron's ABI), so tests stub both.
@@ -3800,11 +3800,13 @@ git commit -m "Shortcuts: run the two export commands and return what they repor
 - Modify: `src/ui/palette/PaletteView.js`
 - Test: `test/paletteFeedback.test.mjs`
 
-Today the palette closes first and runs the action second, so an action has nowhere to report. For an item with `feedback: true` it now runs the action first, replaces the list with one line for 1.2 seconds, then closes; any key closes it sooner. Other items behave exactly as before. When the keybinds change while the palette is open, a command's row is left as it is: a keybind stored under a command's id is never drawn as its key. The overlay has no toast, and a system notification would show on a shared screen, which is why the line lives in the palette.
+Today the palette closes first and runs the action second, so an action has nowhere to report. For an item with `feedback: true` it now runs the action first, replaces the list with one line for 1.2 seconds, then closes; a key closes it sooner. Other items behave exactly as before. When the keybinds change while the palette is open, a command's row is left as it is: a keybind stored under a command's id is never drawn as its key. The overlay has no toast, and a system notification would show on a shared screen, which is why the line lives in the palette.
 
 A command can take seconds: an export waits up to 5 for a slow folder. While it runs, a second Enter does nothing. Escape closes the palette and stops the wait: the answer is dropped when it arrives, and it can never be shown as the result of a later command. So a command that never answers cannot keep the palette busy past a close.
 
-There is no DOM test harness in this repository, so `PaletteView.js` itself is covered by the build in Step 6 and the manual check in Task 13. The wording, and the bookkeeping of which command is still waited for, live in a pure helper, which is tested.
+While the line shows, Escape closes the palette at once. Any other key does after the first quarter of a second, so the second Enter of a double press cannot hide the line unread; a modifier or an auto-repeat never closes it. Closing puts the palette back to an empty search before its window hides.
+
+There is no DOM test harness in this repository, so `PaletteView.js` itself is covered by the build in Step 6 and the manual check in Task 13. The wording, the bookkeeping of which command is still waited for, the rule for which key closes the line, and the rule that a command never shows a key live in a pure helper, which is tested.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -3812,7 +3814,7 @@ There is no DOM test harness in this repository, so `PaletteView.js` itself is c
 import { describe, it, expect } from 'vitest';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
-const { feedbackText, createRunTracker } = require('../src/features/shortcuts/paletteFeedback');
+const { feedbackText, createRunTracker, dismissesNotice, applyKeybinds } = require('../src/features/shortcuts/paletteFeedback');
 
 describe('feedbackText', () => {
     it('prefers the message, then the error', () => {
@@ -3862,6 +3864,45 @@ describe('createRunTracker', () => {
         expect(runs.settle(0)).toBe(false);
     });
 });
+
+describe('dismissesNotice', () => {
+    it('closes on Escape at once, and on any other key after the first moment', () => {
+        expect(dismissesNotice({ key: 'Escape' }, 0)).toBe(true);
+        expect(dismissesNotice({ key: 'Enter' }, 0)).toBe(false);
+        expect(dismissesNotice({ key: 'Enter' }, 249)).toBe(false);
+        expect(dismissesNotice({ key: 'Enter' }, 250)).toBe(true);
+        expect(dismissesNotice({ key: 'a' }, 600)).toBe(true);
+    });
+
+    it('ignores a key that is only held: a modifier, or an auto-repeat', () => {
+        for (const key of ['Shift', 'Meta', 'Control', 'Alt']) expect(dismissesNotice({ key }, 600)).toBe(false);
+        expect(dismissesNotice({ key: 'Enter', repeat: true }, 600)).toBe(false);
+        expect(dismissesNotice({}, 600)).toBe(false);
+        expect(dismissesNotice(undefined, 600)).toBe(false);
+    });
+});
+
+describe('applyKeybinds', () => {
+    const items = [
+        { id: 'newChat', label: 'New chat', accelerator: 'Cmd+N' },
+        { id: 'exportSession', label: 'Export session to folder', accelerator: '', feedback: true },
+        { id: 'quietCommand', label: 'A command that reports nothing', accelerator: '', feedback: false },
+    ];
+
+    it('draws a stored keybind on an action and never on a command', () => {
+        const next = applyKeybinds(items, { newChat: 'Cmd+Shift+N', exportSession: 'Cmd+E', quietCommand: 'Cmd+J' });
+        expect(next[0].accelerator).toBe('Cmd+Shift+N');
+        expect(next[1]).toBe(items[1]);
+        expect(next[2]).toBe(items[2]);
+        expect(next.map(item => item.accelerator)).toEqual(['Cmd+Shift+N', '', '']);
+    });
+
+    it('keeps the key an action has when none is stored, and the items when there are no keybinds', () => {
+        expect(applyKeybinds(items, {})[0].accelerator).toBe('Cmd+N');
+        expect(applyKeybinds(items, null)).toBe(items);
+        expect(applyKeybinds(items, undefined)).toBe(items);
+    });
+});
 ```
 
 - [ ] **Step 2: Run the test to verify it fails**
@@ -3873,11 +3914,11 @@ Expected: FAIL with `Error: Cannot find module '../src/features/shortcuts/palett
 
 ```js
 /**
- * What the palette needs for a command that reports back: the line to show,
- * and which command it is still waiting for.
+ * The palette's rules for a command that reports back, kept out of the view
+ * so they are tested: the line to show, which command is still waited for,
+ * which key closes the line, and that a command never shows a key.
  *
- * Pure, so both are tested. Plain CommonJS: the renderer bundle and the
- * tests both load it.
+ * Pure. Plain CommonJS: the renderer bundle and the tests both load it.
  */
 
 /**
@@ -3901,6 +3942,9 @@ function feedbackText(result) {
  * `reset()`, called whenever the palette closes or loads, stops the wait.
  * So a command that never answers cannot keep the palette busy past a close,
  * and a late answer is never shown as the result of a newer command.
+ *
+ * The view asks `busy` before it begins a command. `begin()` while one is
+ * waited for stops the wait for the older one.
  */
 function createRunTracker() {
     let last = 0; // the newest ticket handed out
@@ -3925,13 +3969,51 @@ function createRunTracker() {
     };
 }
 
-module.exports = { feedbackText, createRunTracker };
+/** Keys that are held, not pressed: on their own they ask for nothing. */
+const HELD_KEYS = new Set(['Shift', 'Meta', 'Control', 'Alt', 'AltGraph', 'CapsLock', 'Fn']);
+
+/** How long a fresh line ignores keys, so the second Enter of a double press cannot hide it unread. */
+const NOTICE_GRACE_MS = 250;
+
+/**
+ * Whether a key press closes the palette while it shows a result.
+ *
+ * Escape always does. Any other key does too, except a key that is only held
+ * (a modifier, an auto-repeat) and a key pressed in the first moment of the
+ * line.
+ *
+ * @param {{key?: string, repeat?: boolean}|null|undefined} event  the keydown event
+ * @param {number} shownForMs  how long the line has been on screen
+ * @returns {boolean}
+ */
+function dismissesNotice(event, shownForMs) {
+    const key = event && event.key;
+    if (key === 'Escape') return true;
+    if (!key || HELD_KEYS.has(key) || event.repeat) return false;
+    return shownForMs >= NOTICE_GRACE_MS;
+}
+
+/**
+ * The palette's items with the stored keybinds drawn on them. A palette-only
+ * command (it carries `feedback`) never has a key, whatever is stored under
+ * its id.
+ *
+ * @param {Array<{id: string, accelerator: string}>} items
+ * @param {Object<string, string>|null|undefined} keybinds  accelerators by action id
+ * @returns {Array<{id: string, accelerator: string}>}
+ */
+function applyKeybinds(items, keybinds) {
+    if (!keybinds) return items;
+    return items.map(item => ('feedback' in item ? item : { ...item, accelerator: keybinds[item.id] || item.accelerator }));
+}
+
+module.exports = { feedbackText, createRunTracker, dismissesNotice, applyKeybinds };
 ```
 
 - [ ] **Step 4: Run the test to verify it passes**
 
 Run: `npx vitest run test/paletteFeedback.test.mjs`
-Expected: PASS, `Tests  5 passed (5)`
+Expected: PASS, `Tests  9 passed (9)`
 
 - [ ] **Step 5: Show the result in `PaletteView.js`**
 
@@ -3945,7 +4027,7 @@ Replace with:
 
 ```js
 import { accelGlyphs } from '../../features/shortcuts/accelerator.js';
-import { feedbackText, createRunTracker } from '../../features/shortcuts/paletteFeedback.js';
+import { feedbackText, createRunTracker, dismissesNotice, applyKeybinds } from '../../features/shortcuts/paletteFeedback.js';
 ```
 
 In `src/ui/palette/PaletteView.js`, find:
@@ -3973,7 +4055,7 @@ Replace with:
 
 ```js
         .empty { padding: 20px; text-align: center; font-size: 13px; color: var(--text-2); }
-        .notice { padding: 20px; text-align: center; font-size: 13px; color: var(--text); }
+        .notice { padding: 20px; text-align: center; font-size: 13px; color: var(--text); overflow-wrap: anywhere; }
 ```
 
 In `src/ui/palette/PaletteView.js`, find:
@@ -4006,6 +4088,7 @@ Replace with:
         this.notice = '';
         this._runs = createRunTracker();
         this._noticeTimer = null;
+        this._noticeAt = 0;
         this._onLoad = (_event, items) => {
             this._clearNotice();
             this.items = Array.isArray(items) ? items : [];
@@ -4020,8 +4103,8 @@ In `src/ui/palette/PaletteView.js`, find:
 Replace with:
 
 ```js
-            // A palette-only command (it carries `feedback`) never has a key, whatever is stored under its id.
-            this.items = this.items.map(item => ('feedback' in item ? item : { ...item, accelerator: keybinds[item.id] || item.accelerator }));
+            // A palette-only command never has a key, whatever is stored under its id.
+            this.items = applyKeybinds(this.items, keybinds);
 ```
 
 In `src/ui/palette/PaletteView.js`, find:
@@ -4060,6 +4143,7 @@ In `src/ui/palette/PaletteView.js`, find:
 Replace with:
 
 ```js
+    /** Stops waiting for a command and takes its line off the screen. */
     _clearNotice() {
         clearTimeout(this._noticeTimer);
         this._noticeTimer = null;
@@ -4068,10 +4152,11 @@ Replace with:
     }
 
     _close() {
-        clearTimeout(this._noticeTimer);
-        this._noticeTimer = null;
         // A command still running is no longer waited for: its answer has nowhere to show.
-        this._runs.reset();
+        this._clearNotice();
+        // Back to an empty search before the window hides, so the next opening cannot start on this one's last frame.
+        this.query = '';
+        this.selectedIndex = 0;
         window.api?.palette?.close();
     }
 
@@ -4094,8 +4179,11 @@ Replace with:
         } catch (error) {
             console.error('[PaletteView] runAction failed:', error);
         }
-        if (!this._runs.settle(ticket)) return; // the palette was closed or opened again while the command ran
+        // Dropped if the palette was closed or opened again while the command ran. If the window was hidden
+        // some other way (it lost focus), the line is set unseen and the next opening clears it.
+        if (!this._runs.settle(ticket)) return;
         this.notice = feedbackText(result);
+        this._noticeAt = performance.now();
         this._noticeTimer = setTimeout(() => this._close(), NOTICE_MS);
     }
 ```
@@ -4112,9 +4200,9 @@ Replace with:
 ```js
     _onKeyDown(e) {
         if (this.notice) {
-            // Any key dismisses the result.
+            // The result is on screen: a key closes it or does nothing, and never reaches the list.
             e.preventDefault();
-            this._close();
+            if (dismissesNotice(e, performance.now() - this._noticeAt)) this._close();
             return;
         }
         const items = this.visibleItems;
@@ -4700,7 +4788,7 @@ git commit -m "Preferences: an Export section for the folder, auto-export and th
 - [ ] **Step 1: Run the full suite**
 
 Run: `npx vitest run`
-Expected: every file passes, with 12 more files and 166 more tests than the baseline from Task 0 (`Test Files  42 passed (42)`, `Tests  425 passed (425)` on 2026-12-20).
+Expected: every file passes, with 12 more files and 170 more tests than the baseline from Task 0 (`Test Files  42 passed (42)`, `Tests  429 passed (429)` on 2026-12-20).
 
 - [ ] **Step 2: Build the renderer**
 
