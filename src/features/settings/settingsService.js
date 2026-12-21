@@ -427,6 +427,21 @@ async function setUseScreenContext(enabled) {
     return Boolean(enabled);
 }
 
+// How long the folder picker waits for its write check. Long, because macOS can
+// hold the write while it asks the user for access to the folder.
+const EXPORT_PROBE_WAIT_MS = 30000;
+
+/** `exportLastResult` in the shape the export service records, or null for anything else. */
+function lastExportResult(value) {
+    if (!value || typeof value !== 'object') return null;
+    return {
+        ok: value.ok === true,
+        path: typeof value.path === 'string' ? value.path : '',
+        error: typeof value.error === 'string' ? value.error : '',
+        at: Number.isFinite(value.at) ? value.at : null,
+    };
+}
+
 /** The export settings the General page shows, plus the last automatic export's outcome. */
 async function getExportSettings() {
     const settings = await getSettings();
@@ -434,18 +449,25 @@ async function getExportSettings() {
         exportAutoEnabled: settings.exportAutoEnabled === true,
         exportFolder: typeof settings.exportFolder === 'string' ? settings.exportFolder : '',
         exportIncludeTranscript: settings.exportIncludeTranscript !== false,
-        exportLastResult: settings.exportLastResult || null,
+        exportLastResult: lastExportResult(settings.exportLastResult),
     };
 }
 
-/** Saves any of the three export settings and returns all of them as stored. */
-async function setExportSettings(patch = {}) {
+/**
+ * Saves either of the two export switches and returns all the export settings
+ * as stored. The folder is not set here: only chooseExportFolder sets it,
+ * after checking that it can write there.
+ */
+async function setExportSettings(patch) {
     const next = {};
-    if ('exportAutoEnabled' in patch) next.exportAutoEnabled = Boolean(patch.exportAutoEnabled);
-    if ('exportIncludeTranscript' in patch) next.exportIncludeTranscript = Boolean(patch.exportIncludeTranscript);
-    if ('exportFolder' in patch) next.exportFolder = String(patch.exportFolder || '');
-    const saved = await saveSettings(next);
-    if (!saved.success) throw new Error(saved.error || 'Could not save');
+    if (patch && typeof patch === 'object') {
+        if ('exportAutoEnabled' in patch) next.exportAutoEnabled = Boolean(patch.exportAutoEnabled);
+        if ('exportIncludeTranscript' in patch) next.exportIncludeTranscript = Boolean(patch.exportIncludeTranscript);
+    }
+    if (Object.keys(next).length > 0) {
+        const saved = await saveSettings(next);
+        if (!saved.success) throw new Error(saved.error || 'Could not save');
+    }
     return getExportSettings();
 }
 
@@ -456,7 +478,8 @@ async function setExportSettings(patch = {}) {
  */
 async function chooseExportFolder(parentWindow) {
     const { dialog } = require('electron');
-    const { probeFolder } = require('../export/exportFiles');
+    // Required here, not at the top, like the picker: only this function needs them.
+    const { probeFolder, within, failureText } = require('../export/exportFiles');
     const current = await getExportSettings();
     const options = {
         title: 'Choose an export folder',
@@ -470,12 +493,13 @@ async function chooseExportFolder(parentWindow) {
     if (result.canceled || !result.filePaths || !result.filePaths[0]) return null;
     const folder = result.filePaths[0];
     try {
-        await probeFolder(folder);
+        await within(EXPORT_PROBE_WAIT_MS, probeFolder(folder));
     } catch (error) {
-        console.warn('[SettingsService] Export folder is not writable:', error.message);
-        return { error: 'Epsilon cannot write to that folder.' };
+        console.warn('[SettingsService] Export folder cannot be used:', error.message);
+        return { error: `Epsilon cannot use that folder: ${failureText(error)}` };
     }
-    await saveSettings({ exportFolder: folder });
+    const saved = await saveSettings({ exportFolder: folder });
+    if (!saved.success) return { error: 'Epsilon could not save that folder.' };
     return { folder };
 }
 
@@ -534,12 +558,12 @@ module.exports = {
     updateContentProtection,
     getAutoUpdateSetting,
     getAutoHideOnScreenShare,
-    getExportSettings,
-    setExportSettings,
-    chooseExportFolder,
     setAutoHideOnScreenShare,
     getUseScreenContext,
     setUseScreenContext,
+    getExportSettings,
+    setExportSettings,
+    chooseExportFolder,
     setAutoUpdateSetting,
     // Model settings facade
     getModelSettings,

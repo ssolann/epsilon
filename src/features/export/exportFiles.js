@@ -2,8 +2,8 @@
  * Where an export goes on disk, and writing it there.
  *
  * Node's `fs`, `path` and `crypto` only. Everything is async so a slow or
- * hung volume cannot block the main process; callers race these against a
- * timeout.
+ * hung volume cannot block the main process; a caller bounds its wait with
+ * `within`, and turns a failure into words with `failureText`.
  *
  * Three rules protect the user's notes folder:
  *  - a file is only ever replaced if it is our own export of the same session
@@ -190,4 +190,63 @@ async function probeFolder(dir) {
     });
 }
 
-module.exports = { pickTargetPath, writeExport, probeFolder };
+/**
+ * Waits for file work, but not for ever: a volume that has stopped answering
+ * never settles it. The work cannot be cancelled. If it ends later, what it
+ * did stands; if it fails later, nobody is waiting to be told.
+ *
+ * @template T
+ * @param {number} ms
+ * @param {Promise<T>} work
+ * @returns {Promise<T>}  rejects with code `ETIMEDOUT` when `ms` pass first
+ */
+function within(ms, work) {
+    let timer;
+    const late = new Promise((resolve, reject) => {
+        timer = setTimeout(() => reject(exportError('ETIMEDOUT', 'the export folder did not answer in time')), ms);
+    });
+    // race() listens to both, so work that fails after the wait is not an unhandled rejection.
+    return Promise.race([work, late]).finally(() => clearTimeout(timer));
+}
+
+// What went wrong, by the code on the error: this module's own codes, then Node's.
+const FAILURES = new Map([
+    ['folder_missing', 'folder not found'],
+    // Earlier work on the folder has not ended: a slow volume, or one that has stopped answering.
+    ['folder_busy', 'the folder is still busy'],
+    ['too_many_collisions', 'too many files with this name'],
+    ['ENOENT', 'folder not found'],
+    ['ENOTDIR', 'folder not found'],
+    ['EACCES', 'no permission to write to the folder'],
+    ['EPERM', 'no permission to write to the folder'],
+    ['EROFS', 'the folder is read-only'],
+    ['ENOSPC', 'the disk is full'],
+    ['EDQUOT', 'the disk is full'],
+    ['ENAMETOOLONG', 'the file name is too long'],
+    ['EBUSY', 'the folder is still busy'],
+    ['EIO', 'the disk reported an error'],
+    // What a sleeping network share or an unplugged disk answers, and what `within` says when the time is up.
+    ['ETIMEDOUT', 'the folder is not answering'],
+    ['EHOSTDOWN', 'the folder is not answering'],
+    ['EHOSTUNREACH', 'the folder is not answering'],
+    ['ENETDOWN', 'the folder is not answering'],
+    ['ENETUNREACH', 'the folder is not answering'],
+    ['ENOTCONN', 'the folder is not answering'],
+    ['ESTALE', 'the folder is not answering'],
+]);
+
+const MAX_REASON_LENGTH = 120;
+
+/**
+ * A failure as a few words for a one-line status. A system error's own
+ * message is never shown: it holds the full path of the user's folder.
+ */
+function failureText(error) {
+    const code = error && error.code;
+    if (FAILURES.has(code)) return FAILURES.get(code);
+    if (typeof code === 'string' && /^E[A-Z0-9]+$/.test(code)) return `the system reported ${code}`;
+    const message = typeof error === 'string' ? error : error && error.message;
+    return String(message || '').split('\n')[0].trim().slice(0, MAX_REASON_LENGTH) || 'unknown error';
+}
+
+module.exports = { pickTargetPath, writeExport, probeFolder, within, failureText };

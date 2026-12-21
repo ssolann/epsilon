@@ -13,7 +13,7 @@ const askRepository = require('../ask/repositories');
 const summaryRepository = require('../listen/summary/repositories');
 const settingsService = require('../settings/settingsService');
 const { renderSessionMarkdown, exportFileName } = require('./sessionMarkdown');
-const { writeExport } = require('./exportFiles');
+const { writeExport, within, failureText } = require('./exportFiles');
 
 const MESSAGES = {
     noSession: 'No session to export yet',
@@ -21,63 +21,8 @@ const MESSAGES = {
     noFolder: 'Choose an export folder in Preferences first',
 };
 
-// What went wrong, by the code on the error: the file writer's own codes, then Node's.
-const FAILURES = new Map([
-    ['folder_missing', 'folder not found'],
-    // Earlier work on the folder has not ended: a slow volume, or one that has stopped answering.
-    ['folder_busy', 'the folder is still busy'],
-    ['too_many_collisions', 'too many files with this name'],
-    ['ENOENT', 'folder not found'],
-    ['ENOTDIR', 'folder not found'],
-    ['EACCES', 'no permission to write to the folder'],
-    ['EPERM', 'no permission to write to the folder'],
-    ['EROFS', 'the folder is read-only'],
-    ['ENOSPC', 'the disk is full'],
-    ['EDQUOT', 'the disk is full'],
-    ['ENAMETOOLONG', 'the file name is too long'],
-    ['EBUSY', 'the folder is still busy'],
-    ['EIO', 'the disk reported an error'],
-    // What a sleeping network share or an unplugged disk answers.
-    ['ETIMEDOUT', 'the folder is not answering'],
-    ['EHOSTDOWN', 'the folder is not answering'],
-    ['EHOSTUNREACH', 'the folder is not answering'],
-    ['ENETDOWN', 'the folder is not answering'],
-    ['ENETUNREACH', 'the folder is not answering'],
-    ['ENOTCONN', 'the folder is not answering'],
-    ['ESTALE', 'the folder is not answering'],
-]);
-
-const MAX_REASON_LENGTH = 120;
-
-// How long "Export session to folder" waits for the folder before it says so.
+// How long "Export session to folder" waits for the folder before it says so: the palette is waiting for a line to show.
 const EXPORT_WAIT_MS = 5000;
-
-/**
- * Waits for a write, but not for ever: a volume that has stopped answering
- * never settles, and the palette is waiting for a line to show. The write
- * cannot be cancelled. If it ends later the file is there after all; if it
- * fails later, nobody is waiting to be told.
- */
-function writeWithin(ms, write) {
-    let timer;
-    const late = new Promise((resolve, reject) => {
-        timer = setTimeout(() => reject(Object.assign(new Error('the export folder did not answer in time'), { code: 'ETIMEDOUT' })), ms);
-    });
-    // race() listens to both, so a write that fails after the wait is not an unhandled rejection.
-    return Promise.race([write, late]).finally(() => clearTimeout(timer));
-}
-
-/**
- * A failure as a few words for a one-line status. A system error's own
- * message is never shown: it holds the full path of the user's folder.
- */
-function failureText(error) {
-    const code = error && error.code;
-    if (FAILURES.has(code)) return FAILURES.get(code);
-    if (typeof code === 'string' && /^E[A-Z0-9]+$/.test(code)) return `the system reported ${code}`;
-    const message = typeof error === 'string' ? error : error && error.message;
-    return String(message || '').split('\n')[0].trim().slice(0, MAX_REASON_LENGTH) || 'unknown error';
-}
 
 /** The live listen session if there is one, else the most recent listen session. */
 async function resolveSessionId(liveSessionId) {
@@ -142,7 +87,7 @@ async function exportCurrentSession(liveSessionId) {
         const ready = await prepare(liveSessionId);
         if (ready.message) return { success: false, message: ready.message };
         if (!ready.settings.exportFolder) return { success: false, message: MESSAGES.noFolder };
-        const written = await writeWithin(EXPORT_WAIT_MS, writeExport(ready.settings.exportFolder, ready.fileName, ready.markdown, ready.id));
+        const written = await within(EXPORT_WAIT_MS, writeExport(ready.settings.exportFolder, ready.fileName, ready.markdown, ready.id));
         return { success: true, message: `Saved: ${path.basename(written.path)}`, path: written.path };
     } catch (error) {
         console.error('[Export] export failed:', error);

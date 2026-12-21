@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 const require = createRequire(import.meta.url);
-const { writeExport, pickTargetPath, probeFolder } = require('../src/features/export/exportFiles');
+const { writeExport, pickTargetPath, probeFolder, within, failureText } = require('../src/features/export/exportFiles');
 
 const EXPORTED_AT = Date.UTC(2026, 11, 20, 19, 50, 3);
 const NAME = '2026-12-20 Pricing changes.md';
@@ -247,5 +247,48 @@ describe('trouble on the way', () => {
         }
         expect(names()).toEqual(['inner']);
         expect(fs.readdirSync(inner)).toEqual([]);
+    });
+});
+
+describe('within', () => {
+    it('hands on what the work gives, and leaves no timer behind', async () => {
+        vi.useFakeTimers();
+        expect(await within(5000, Promise.resolve('done'))).toBe('done');
+        await expect(within(5000, Promise.reject(systemError('EIO')))).rejects.toMatchObject({ code: 'EIO' });
+        expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('stops waiting when the time is up, and drops a failure that comes later', async () => {
+        vi.useFakeTimers();
+        let failLate;
+        let outcome;
+        within(5000, new Promise((resolve, reject) => { failLate = reject; })).then(() => { outcome = 'done'; }, error => { outcome = error.code; });
+        await vi.advanceTimersByTimeAsync(4999);
+        expect(outcome).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(outcome).toBe('ETIMEDOUT');
+        // Vitest fails the run on an unhandled rejection, so this one must be heard and dropped.
+        failLate(systemError('EIO'));
+        await vi.advanceTimersByTimeAsync(0);
+        expect(outcome).toBe('ETIMEDOUT');
+    });
+});
+
+describe('failureText', () => {
+    it('puts the codes of this module and of the system into words', () => {
+        expect(failureText(systemError('folder_missing'))).toBe('folder not found');
+        expect(failureText(systemError('folder_busy'))).toBe('the folder is still busy');
+        expect(failureText(systemError('too_many_collisions'))).toBe('too many files with this name');
+        expect(failureText(systemError('EACCES'))).toBe('no permission to write to the folder');
+        expect(failureText(systemError('ETIMEDOUT'))).toBe('the folder is not answering');
+    });
+
+    it('never shows what a system error says, which holds the folder path, and keeps anything else to one short line', () => {
+        const error = Object.assign(new Error("EXDEV: cross-device link not permitted, rename '/Users/me/vault/a' -> '/Users/me/vault/b'"), { code: 'EXDEV' });
+        expect(failureText(error)).toBe('the system reported EXDEV');
+        expect(failureText(new Error(`database is locked\n${'x'.repeat(500)}`))).toBe('database is locked');
+        expect(failureText(new Error('y'.repeat(500)))).toHaveLength(120);
+        expect(failureText('a bare string')).toBe('a bare string');
+        expect(failureText(null)).toBe('unknown error');
     });
 });

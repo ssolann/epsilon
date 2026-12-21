@@ -45,12 +45,17 @@ beforeEach(() => {
     for (const key of Object.keys(data)) delete data[key];
     dialog.showOpenDialog.mockReset();
     vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'epsilon-export-settings-'));
 });
 afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
     fs.rmSync(dir, { recursive: true, force: true });
 });
+
+/** The store refuses to write, as it does on a full disk. */
+const failTheNextSaves = () => vi.spyOn(MemoryStore.prototype, 'set').mockImplementation(() => { throw new Error('disk full'); });
 
 describe('export settings', () => {
     it('start off, with no folder, and with the transcript included', async () => {
@@ -59,11 +64,40 @@ describe('export settings', () => {
         });
     });
 
-    it('save one key at a time and leave the others alone', async () => {
-        await settingsService.setExportSettings({ exportFolder: '/vault' });
+    it('save one switch at a time and leave the rest alone', async () => {
+        await settingsService.saveSettings({ exportFolder: '/vault' });
         const after = await settingsService.setExportSettings({ exportAutoEnabled: 1 });
         expect(after).toMatchObject({ exportAutoEnabled: true, exportFolder: '/vault', exportIncludeTranscript: true });
         expect((await settingsService.setExportSettings({ exportIncludeTranscript: false })).exportIncludeTranscript).toBe(false);
+        expect((await settingsService.getExportSettings()).exportAutoEnabled).toBe(true);
+    });
+
+    it('take the folder only from the picker', async () => {
+        await settingsService.saveSettings({ exportFolder: '/vault' });
+        expect((await settingsService.setExportSettings({ exportFolder: '/anywhere' })).exportFolder).toBe('/vault');
+        expect((await settingsService.setExportSettings({ exportFolder: '' })).exportFolder).toBe('/vault');
+    });
+
+    it('save nothing for a patch that holds no export switch, or is not an object', async () => {
+        const set = vi.spyOn(MemoryStore.prototype, 'set');
+        for (const patch of [{}, null, undefined, 'exportAutoEnabled', 7]) {
+            expect((await settingsService.setExportSettings(patch)).exportAutoEnabled).toBe(false);
+        }
+        expect(set).not.toHaveBeenCalled();
+    });
+
+    it('say so when a switch cannot be saved', async () => {
+        failTheNextSaves();
+        await expect(settingsService.setExportSettings({ exportAutoEnabled: true })).rejects.toThrow('disk full');
+    });
+
+    it('give every stored value its type, whatever the settings file holds', async () => {
+        await settingsService.saveSettings({ exportAutoEnabled: 'true', exportFolder: null, exportIncludeTranscript: 0, exportLastResult: 'oops' });
+        expect(await settingsService.getExportSettings()).toEqual({
+            exportAutoEnabled: false, exportFolder: '', exportIncludeTranscript: true, exportLastResult: null,
+        });
+        await settingsService.saveSettings({ exportLastResult: { ok: 'yes', path: 42, at: 'now', extra: true } });
+        expect((await settingsService.getExportSettings()).exportLastResult).toEqual({ ok: false, path: '', error: '', at: null });
     });
 
     it('ignore keys that are not export settings', async () => {
@@ -95,17 +129,58 @@ describe('chooseExportFolder', () => {
         expect((await settingsService.getExportSettings()).exportFolder).toBe('');
     });
 
-    it('reports a folder it cannot write to and keeps the old one', async () => {
-        await settingsService.setExportSettings({ exportFolder: '/old' });
-        dialog.showOpenDialog.mockResolvedValue({ canceled: false, filePaths: [path.join(dir, 'gone')] });
-        expect(await settingsService.chooseExportFolder(null)).toEqual({ error: 'Epsilon cannot write to that folder.' });
+    it('reports a folder it can open but not write to, and keeps the old one', async () => {
+        await settingsService.saveSettings({ exportFolder: '/old' });
+        dialog.showOpenDialog.mockResolvedValue({ canceled: false, filePaths: [dir] });
+        fs.chmodSync(dir, 0o500);
+        try {
+            expect(await settingsService.chooseExportFolder(null)).toEqual({ error: 'Epsilon cannot use that folder: no permission to write to the folder' });
+        } finally {
+            fs.chmodSync(dir, 0o700);
+        }
         expect((await settingsService.getExportSettings()).exportFolder).toBe('/old');
     });
 
-    it('attaches the picker to the window that asked', async () => {
-        const parent = { isDestroyed: () => false };
+    it('says what is wrong with a folder that is not there', async () => {
+        dialog.showOpenDialog.mockResolvedValue({ canceled: false, filePaths: [path.join(dir, 'gone')] });
+        expect(await settingsService.chooseExportFolder(null)).toEqual({ error: 'Epsilon cannot use that folder: folder not found' });
+        expect((await settingsService.getExportSettings()).exportFolder).toBe('');
+    });
+
+    it('stops waiting after 30 seconds for a folder that does not answer', async () => {
+        vi.useFakeTimers();
+        vi.spyOn(require('fs/promises'), 'stat').mockReturnValue(new Promise(() => {}));
+        dialog.showOpenDialog.mockResolvedValue({ canceled: false, filePaths: [dir] });
+        let result;
+        settingsService.chooseExportFolder(null).then(r => { result = r; });
+        await vi.advanceTimersByTimeAsync(29999);
+        expect(result).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(result).toEqual({ error: 'Epsilon cannot use that folder: the folder is not answering' });
+        expect((await settingsService.getExportSettings()).exportFolder).toBe('');
+    });
+
+    it('says so when the folder cannot be saved', async () => {
+        dialog.showOpenDialog.mockResolvedValue({ canceled: false, filePaths: [dir] });
+        failTheNextSaves();
+        expect(await settingsService.chooseExportFolder(null)).toEqual({ error: 'Epsilon could not save that folder.' });
+    });
+
+    it('opens the picker at the folder in use', async () => {
         dialog.showOpenDialog.mockResolvedValue({ canceled: true, filePaths: [] });
+        await settingsService.chooseExportFolder(null);
+        expect(dialog.showOpenDialog.mock.calls[0][0].defaultPath).toBeUndefined();
+        await settingsService.saveSettings({ exportFolder: dir });
+        await settingsService.chooseExportFolder(null);
+        expect(dialog.showOpenDialog.mock.calls[1][0].defaultPath).toBe(dir);
+    });
+
+    it('attaches the picker to the window that asked, unless that window is gone', async () => {
+        dialog.showOpenDialog.mockResolvedValue({ canceled: true, filePaths: [] });
+        const parent = { isDestroyed: () => false };
         await settingsService.chooseExportFolder(parent);
         expect(dialog.showOpenDialog.mock.calls[0][0]).toBe(parent);
+        await settingsService.chooseExportFolder({ isDestroyed: () => true });
+        expect(dialog.showOpenDialog.mock.calls[1][0].title).toBe('Choose an export folder');
     });
 });
