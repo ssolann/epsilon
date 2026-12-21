@@ -166,6 +166,19 @@ describe('chooseExportFolder', () => {
         expect(await settingsService.chooseExportFolder(null)).toEqual({ error: 'Epsilon could not save that folder.' });
     });
 
+    it('forgets how the last export ended when a folder is chosen, and only then', async () => {
+        const last = { ok: false, path: '', error: 'folder not found', at: 5 };
+        await settingsService.saveSettings({ exportLastResult: last });
+        dialog.showOpenDialog.mockResolvedValue({ canceled: true, filePaths: [] });
+        await settingsService.chooseExportFolder(null);
+        dialog.showOpenDialog.mockResolvedValue({ canceled: false, filePaths: [path.join(dir, 'gone')] });
+        await settingsService.chooseExportFolder(null);
+        expect((await settingsService.getExportSettings()).exportLastResult).toEqual(last);
+        dialog.showOpenDialog.mockResolvedValue({ canceled: false, filePaths: [dir] });
+        await settingsService.chooseExportFolder(null);
+        expect((await settingsService.getExportSettings()).exportLastResult).toBeNull();
+    });
+
     it('opens the picker at the folder in use', async () => {
         dialog.showOpenDialog.mockResolvedValue({ canceled: true, filePaths: [] });
         await settingsService.chooseExportFolder(null);

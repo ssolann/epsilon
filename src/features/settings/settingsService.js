@@ -498,7 +498,8 @@ async function chooseExportFolder(parentWindow) {
         console.warn('[SettingsService] Export folder cannot be used:', error.message);
         return { error: `Epsilon cannot use that folder: ${failureText(error)}` };
     }
-    const saved = await saveSettings({ exportFolder: folder });
+    // How the last export ended belongs to the old folder: a failure there says nothing about this one.
+    const saved = await saveSettings({ exportFolder: folder, exportLastResult: null });
     if (!saved.success) return { error: 'Epsilon could not save that folder.' };
     return { folder };
 }

@@ -1,7 +1,7 @@
 import { html, css, LitElement, nothing } from '../assets/lit-core-2.7.4.min.js';
 import { baseStyles } from './components.js';
 import { updateStatusCopy } from '../../features/settings/updateCopy.js';
-import { exportStatusCopy } from '../../features/settings/exportCopy.js';
+import { autoExportRow } from '../../features/settings/exportCopy.js';
 
 /**
  * Each switch on this page is one of these. `value` is the last confirmed
@@ -139,7 +139,7 @@ export class PreferencesGeneralPage extends LitElement {
         try {
             const result = await api.chooseExportFolder();
             if (result && result.error) this.exportInfo = { ...this.exportInfo, error: result.error };
-            else if (result && result.folder) this.exportInfo = { ...this.exportInfo, folder: result.folder };
+            else if (result && result.folder) this.exportInfo = { ...this.exportInfo, folder: result.folder, lastResult: null };
         } catch (error) {
             this.exportInfo = { ...this.exportInfo, error: 'Could not open the folder picker.' };
         } finally {
@@ -147,11 +147,12 @@ export class PreferencesGeneralPage extends LitElement {
         }
     }
 
-    renderToggle(id, label, disabled = false) {
+    /** `disabled` and `checked` let a row show something other than the stored value: see autoExportRow. */
+    renderToggle(id, label, disabled = false, checked = this.settings[id].value) {
         const s = this.settings[id];
         return html`
             <div class="stack">
-                <pref-toggle label=${label} .checked=${s.value} ?pending=${s.pending} ?disabled=${!s.loaded || disabled} @change=${e => this.change(id, e)}></pref-toggle>
+                <pref-toggle label=${label} .checked=${checked} ?pending=${s.pending} ?disabled=${!s.loaded || disabled} @change=${e => this.change(id, e)}></pref-toggle>
                 ${s.error ? html`<pref-note kind="error">${s.error}<button class="retry" @click=${() => this.load()}>Retry</button></pref-note>` : nothing}
             </div>`;
     }
@@ -163,7 +164,11 @@ export class PreferencesGeneralPage extends LitElement {
     render() {
         const version = this.info?.version || '';
         const loginSubtitle = isMac ? 'Start Epsilon when you log in to your Mac' : 'Start Epsilon when you sign in';
-        const exportStatus = exportStatusCopy(this.exportInfo.lastResult);
+        const autoExport = autoExportRow({
+            autoEnabled: this.settings.exportAuto.value,
+            folder: this.exportInfo.folder,
+            lastResult: this.exportInfo.lastResult,
+        });
         return html`
             <h2>Models</h2>
             <pref-card>
@@ -194,12 +199,11 @@ export class PreferencesGeneralPage extends LitElement {
             <pref-card>
                 <pref-row icon="download" heading="Export folder" subtitle=${this.exportInfo.folder || 'Choose where Markdown copies of your sessions are saved'}>
                     ${this.exportInfo.error ? html`<pref-note kind="error">${this.exportInfo.error}</pref-note>` : nothing}
-                    <pref-button ?disabled=${this.exportInfo.choosing} @click=${this.chooseExportFolder}>Choose…</pref-button>
+                    <pref-button ?disabled=${this.exportInfo.choosing} @click=${this.chooseExportFolder}>${this.exportInfo.choosing ? 'Choosing…' : 'Choose…'}</pref-button>
                 </pref-row>
-                <pref-row icon="refresh" heading="Save a Markdown copy when a session ends"
-                          subtitle=${exportStatus && exportStatus.kind === 'info' ? exportStatus.text : 'Written to the export folder when you stop listening or quit'}>
-                    ${exportStatus && exportStatus.kind === 'error' ? html`<pref-note kind="error">${exportStatus.text}</pref-note>` : nothing}
-                    ${this.renderToggle('exportAuto', 'Save a Markdown copy when a session ends', !this.exportInfo.folder)}
+                <pref-row icon="refresh" heading="Save a Markdown copy when a session ends" subtitle=${autoExport.subtitle}>
+                    ${autoExport.error ? html`<pref-note kind="error">${autoExport.error}</pref-note>` : nothing}
+                    ${this.renderToggle('exportAuto', 'Save a Markdown copy when a session ends', autoExport.disabled, autoExport.checked)}
                 </pref-row>
                 <pref-row icon="messageCircle" heading="Include the transcript" subtitle="Turn off to export only the summary and your Ask questions">
                     ${this.renderToggle('exportTranscript', 'Include the transcript')}
