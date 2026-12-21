@@ -85,17 +85,17 @@ describe('filterActions', () => {
 describe('palette-only commands', () => {
     const { PALETTE_COMMANDS, shortcutRows } = require('../src/features/shortcuts/actions');
 
-    it('are listed in the palette after the actions, with no accelerator', () => {
-        const items = paletteItems({ copySessionMarkdown: 'Cmd+Shift+M' });
-        const ids = items.map(i => i.id);
-        expect(ids.slice(-2)).toEqual(['copySessionMarkdown', 'exportSession']);
-        expect(items.find(i => i.id === 'copySessionMarkdown')).toEqual({
-            id: 'copySessionMarkdown', label: 'Copy session as Markdown', accelerator: '', feedback: true,
-        });
-        expect(items.find(i => i.id === 'exportSession').feedback).toBe(true);
+    it('are listed in the palette after every action, with no accelerator', () => {
+        // A keybind stored under a command's id must not show up as its accelerator.
+        const items = paletteItems({ copySessionMarkdown: 'Cmd+Shift+M', exportSession: 'Cmd+Shift+E' });
+        expect(items.slice(0, -2).map(i => i.id)).toEqual(ACTIONS.filter(a => a.inPalette !== false).map(a => a.id));
+        expect(items.slice(-2)).toEqual([
+            { id: 'copySessionMarkdown', label: 'Copy session as Markdown', accelerator: '', feedback: true },
+            { id: 'exportSession', label: 'Export session to folder', accelerator: '', feedback: true },
+        ]);
     });
 
-    it('get no global shortcut and no row in the shortcut editor', () => {
+    it('have no default keybind and no row in the shortcut editor', () => {
         for (const platform of ['darwin', 'win32']) {
             const defaults = defaultKeybinds(platform);
             const rows = shortcutRows({}, platform).map(r => r.id);

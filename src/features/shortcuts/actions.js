@@ -3,7 +3,8 @@
  *
  * Pure module (no Electron) so it can be unit tested. Global shortcut
  * registration, the command palette, and the shortcut editor all read from
- * this table so they can never drift apart.
+ * this table so they can never drift apart. The palette also lists
+ * PALETTE_COMMANDS, below, which have no shortcut.
  *
  * The first `CORE_ORDER.length` rows are the core set, in the order the
  * Keyboard Shortcuts page shows them. The rest are Epsilon-only extras and
@@ -54,8 +55,9 @@ const LEGACY_DEFAULTS = [
 ];
 
 /**
- * Commands that exist only in the palette. They have no accelerator, so they
- * register no global shortcut and do not appear in the shortcut editor.
+ * Commands that exist only in the palette. They are not rows of ACTIONS: they
+ * have no default keybind and no row in the shortcut editor, and
+ * shortcutsService never registers a global shortcut for one.
  * `feedback: true` keeps the palette open to show what the command did.
  *
  * @typedef {object} PaletteCommand
@@ -130,9 +132,11 @@ function labelFor(id) {
 }
 
 /**
- * Rows for the palette: table order, palette-visible actions only, with the
- * accelerator the user currently has bound (falling back to nothing).
+ * Rows for the palette: the palette-visible actions in table order, each with
+ * the accelerator the user currently has bound (falling back to nothing), then
+ * the palette-only commands, which never have one.
  * @param {Record<string,string>} keybinds  id -> accelerator
+ * @returns {{ id: string, label: string, accelerator: string, feedback?: boolean }[]}
  */
 function paletteItems(keybinds = {}) {
     const actions = ACTIONS
