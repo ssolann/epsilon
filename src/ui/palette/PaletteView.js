@@ -1,5 +1,6 @@
 import { html, css, LitElement } from '../assets/lit-core-2.7.4.min.js';
 import { accelGlyphs } from '../../features/shortcuts/accelerator.js';
+import { feedbackText, createRunTracker } from '../../features/shortcuts/paletteFeedback.js';
 import { overlayTokens, overlayPanel, overlayControls } from '../styles/tokens.js';
 
 /** Pure filter, duplicated from src/features/shortcuts/actions.js (renderer has no require). */
@@ -11,6 +12,9 @@ function filterItems(items, query) {
         return words.every(w => label.includes(w));
     });
 }
+
+/** How long the result of a command stays on screen before the palette closes. */
+const NOTICE_MS = 1200;
 
 /** The command palette: one search field over the shortcut table. */
 export class PaletteView extends LitElement {
@@ -52,12 +56,14 @@ export class PaletteView extends LitElement {
         .row span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
         .keys { display: flex; gap: 4px; flex: 0 0 auto; }
         .empty { padding: 20px; text-align: center; font-size: 13px; color: var(--text-2); }
+        .notice { padding: 20px; text-align: center; font-size: 13px; color: var(--text); }
     `];
 
     static properties = {
         items: { type: Array, state: true },
         query: { type: String, state: true },
         selectedIndex: { type: Number, state: true },
+        notice: { type: String, state: true },
     };
 
     constructor() {
@@ -65,7 +71,11 @@ export class PaletteView extends LitElement {
         this.items = [];
         this.query = '';
         this.selectedIndex = 0;
+        this.notice = '';
+        this._runs = createRunTracker();
+        this._noticeTimer = null;
         this._onLoad = (_event, items) => {
+            this._clearNotice();
             this.items = Array.isArray(items) ? items : [];
             this.query = '';
             this.selectedIndex = 0;
@@ -73,7 +83,8 @@ export class PaletteView extends LitElement {
         };
         this._onShortcutsUpdated = (_event, keybinds) => {
             if (!keybinds) return;
-            this.items = this.items.map(item => ({ ...item, accelerator: keybinds[item.id] || item.accelerator }));
+            // A palette-only command (it carries `feedback`) never has a key, whatever is stored under its id.
+            this.items = this.items.map(item => ('feedback' in item ? item : { ...item, accelerator: keybinds[item.id] || item.accelerator }));
         };
         this._onWindowFocus = () => this._focusInput();
     }
@@ -94,6 +105,7 @@ export class PaletteView extends LitElement {
             window.api.palette.removeOnShortcutsUpdated(this._onShortcutsUpdated);
         }
         window.removeEventListener('focus', this._onWindowFocus);
+        this._clearNotice();
     }
 
     get visibleItems() {
@@ -104,18 +116,43 @@ export class PaletteView extends LitElement {
         requestAnimationFrame(() => this.shadowRoot?.querySelector('input')?.focus());
     }
 
+    _clearNotice() {
+        clearTimeout(this._noticeTimer);
+        this._noticeTimer = null;
+        this._runs.reset();
+        this.notice = '';
+    }
+
     _close() {
+        clearTimeout(this._noticeTimer);
+        this._noticeTimer = null;
+        // A command still running is no longer waited for: its answer has nowhere to show.
+        this._runs.reset();
         window.api?.palette?.close();
     }
 
     async _run(item) {
-        if (!item) return;
-        this._close();
+        if (!item || this.notice || this._runs.busy) return;
+        if (!item.feedback) {
+            this._close();
+            try {
+                await window.api?.palette?.runAction(item.id);
+            } catch (error) {
+                console.error('[PaletteView] runAction failed:', error);
+            }
+            return;
+        }
+        // A command that reports back: stay open just long enough to show what it did.
+        const ticket = this._runs.begin();
+        let result = null;
         try {
-            await window.api?.palette?.runAction(item.id);
+            result = await window.api?.palette?.runAction(item.id);
         } catch (error) {
             console.error('[PaletteView] runAction failed:', error);
         }
+        if (!this._runs.settle(ticket)) return; // the palette was closed or opened again while the command ran
+        this.notice = feedbackText(result);
+        this._noticeTimer = setTimeout(() => this._close(), NOTICE_MS);
     }
 
     _onInput(e) {
@@ -124,6 +161,12 @@ export class PaletteView extends LitElement {
     }
 
     _onKeyDown(e) {
+        if (this.notice) {
+            // Any key dismisses the result.
+            e.preventDefault();
+            this._close();
+            return;
+        }
         const items = this.visibleItems;
         switch (e.key) {
             case 'ArrowDown':
@@ -168,7 +211,9 @@ export class PaletteView extends LitElement {
                     <span class="hint" aria-hidden="true"><span class="keycap">↑</span><span class="keycap">↓</span><span class="keycap">↵</span></span>
                 </div>
                 <div class="list scroll" role="listbox">
-                    ${items.length === 0
+                    ${this.notice
+                        ? html`<div class="notice" role="status">${this.notice}</div>`
+                        : items.length === 0
                         ? html`<div class="empty">No matching actions</div>`
                         : items.map((item, i) => html`
                             <div class="row ${i === this.selectedIndex ? 'selected' : ''}" role="option" aria-selected=${i === this.selectedIndex}
