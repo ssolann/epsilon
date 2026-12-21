@@ -77,6 +77,9 @@ class SummaryService {
         }
 
         const recentConversation = this.formatConversationForPrompt(conversationTexts, maxTurns);
+        // The session this analysis is for. It can end, and another begin, before the model answers.
+        const sessionId = this.currentSessionId;
+        const previous = this.previousAnalysisResult;
 
         // 이전 분석 결과를 프롬프트에 포함
         let contextualPrompt = '';
@@ -95,8 +98,8 @@ Please build upon this context while analyzing the new conversation segments.
         const systemPrompt = basePrompt.replace('{{CONVERSATION_HISTORY}}', recentConversation);
 
         try {
-            if (this.currentSessionId) {
-                await sessionRepository.touch(this.currentSessionId);
+            if (sessionId) {
+                await sessionRepository.touch(sessionId);
             }
 
             let modelInfo = await modelStateService.getCurrentModelInfo('llm');
@@ -159,12 +162,12 @@ Keep all points concise and build upon previous analysis if provided.`,
 
             const responseText = completion.content;
             console.log(`✅ Analysis response received: ${responseText}`);
-            const structuredData = this.parseResponseText(responseText, this.previousAnalysisResult);
+            const structuredData = this.parseResponseText(responseText, previous);
 
-            if (this.currentSessionId) {
+            if (sessionId) {
                 try {
-                    summaryRepository.saveSummary({
-                        sessionId: this.currentSessionId,
+                    await summaryRepository.saveSummary({
+                        sessionId,
                         text: responseText,
                         tldr: structuredData.summary.join('\n'),
                         bullet_json: JSON.stringify(structuredData.topic.bullets),
@@ -175,6 +178,9 @@ Keep all points concise and build upon previous analysis if provided.`,
                     console.error('[DB] Failed to save summary:', err);
                 }
             }
+            // Another session is live by now. This summary is saved above with its own
+            // session, and nothing of it may reach the new one.
+            if (sessionId !== this.currentSessionId) return null;
 
             // 분석 결과 저장
             this.previousAnalysisResult = structuredData;

@@ -59,7 +59,8 @@ afterEach(() => {
 describe('listenService: a completed turn', () => {
     it('is saved with the times the STT service reports', async () => {
         listenService.sttService.onTranscriptionComplete('Me', ' hello there ', { startedAtMs: 1000, endedAtMs: 1800 });
-        await listenService.turnSaves;
+        // One flat promise with no value, however many turns a meeting has.
+        expect(await listenService.turnSaves).toBeUndefined();
         expect(sttRepository.addTranscript).toHaveBeenCalledWith({
             sessionId: 's1', speaker: 'Me', text: 'hello there', startedAtMs: 1000, endedAtMs: 1800,
         });
@@ -70,6 +71,16 @@ describe('listenService: a completed turn', () => {
         expect(sttRepository.addTranscript).toHaveBeenCalledWith({
             sessionId: 's1', speaker: 'Them', text: 'hi', startedAtMs: undefined, endedAtMs: undefined,
         });
+    });
+
+    it('goes to the session it was said in, even if that session ends while it is being saved', async () => {
+        let finishTouch;
+        sessionRepository.touch.mockImplementationOnce(() => new Promise(resolve => { finishTouch = resolve; }));
+        const saving = listenService.saveConversationTurn('Me', 'last words', {});
+        listenService.currentSessionId = null;
+        finishTouch();
+        await saving;
+        expect(sttRepository.addTranscript).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 's1', text: 'last words' }));
     });
 });
 
@@ -107,6 +118,21 @@ describe('listenService: closing a session', () => {
         await closing;
         expect(sttRepository.addTranscript).toHaveBeenCalledTimes(2);
         expect(sessionRepository.end).toHaveBeenCalledWith('s1');
+    });
+
+    it('saves the turn the STT service flushes while it closes, before the session ends', async () => {
+        let finishSave;
+        sessionRepository.touch.mockImplementationOnce(() => new Promise(resolve => { finishSave = resolve; }));
+        listenService.sttService.closeSessions = vi.fn(async () => {
+            listenService.sttService.onTranscriptionComplete('Me', 'said just before Stop', { startedAtMs: 5000, endedAtMs: 6000 });
+        });
+        const closing = listenService.closeSession();
+        await new Promise(r => setTimeout(r, 0));
+        expect(sessionRepository.end).not.toHaveBeenCalled();
+        finishSave();
+        await closing;
+        expect(sttRepository.addTranscript).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 's1', text: 'said just before Stop' }));
+        expect(sttRepository.addTranscript.mock.invocationCallOrder[0]).toBeLessThan(sessionRepository.end.mock.invocationCallOrder[0]);
     });
 
     it('leaves a title the session already has', async () => {

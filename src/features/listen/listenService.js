@@ -34,7 +34,8 @@ class ListenService {
                 const save = this.handleTranscriptionComplete(speaker, text, timing).catch(error => {
                     console.error('[ListenService] Failed to handle a completed turn:', error);
                 });
-                this.turnSaves = Promise.all([this.turnSaves, save]);
+                // Every save so far, as one promise with no value: it stays flat however long the meeting.
+                this.turnSaves = Promise.all([this.turnSaves, save]).then(() => {});
             },
             onStatusUpdate: (status) => {
                 this.sendToRenderer('update-status', status);
@@ -196,22 +197,24 @@ class ListenService {
     }
 
     async saveConversationTurn(speaker, transcription, timing = {}) {
-        if (!this.currentSessionId) {
+        // Read once: the session can end while the writes below are awaited.
+        const sessionId = this.currentSessionId;
+        if (!sessionId) {
             console.error('[DB] Cannot save turn, no active session ID.');
             return;
         }
         if (transcription.trim() === '') return;
 
         try {
-            await sessionRepository.touch(this.currentSessionId);
+            await sessionRepository.touch(sessionId);
             await sttRepository.addTranscript({
-                sessionId: this.currentSessionId,
+                sessionId,
                 speaker: speaker,
                 text: transcription.trim(),
                 startedAtMs: timing.startedAtMs,
                 endedAtMs: timing.endedAtMs,
             });
-            console.log(`[DB] Saved transcript for session ${this.currentSessionId}: (${speaker})`);
+            console.log(`[DB] Saved transcript for session ${sessionId}: (${speaker})`);
         } catch (error) {
             console.error('Failed to save transcript to DB:', error);
         }
