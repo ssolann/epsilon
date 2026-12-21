@@ -284,13 +284,19 @@ Messages returned to the palette:
 - `Export failed: no permission to write to the folder`
 - `Export failed: the folder is read-only`
 - `Export failed: the disk is full`
-- `Export failed: <the error's own message>` for anything else
+- `Export failed: the file name is too long`
+- `Export failed: the disk reported an error`
+- `Export failed: the system reported <CODE>` for any other system error. Its own message is never shown: it holds the full path of the export folder.
+- `Export failed: <first line of the error's message, at most 120 characters>` for anything else
 - `Copy failed: <reason>`
 
 `autoExport` stores its outcome as `exportLastResult`, `{ ok, path, error, at }`,
-in the same per-user settings object. A failure is recorded only once a write
-was attempted, so a session that was skipped as empty leaves the last result
-alone. It never throws.
+in the same per-user settings object. An outcome is recorded only once there
+is something to write, so a session that was skipped as empty, or a database
+error while loading the session, leaves the last result alone. If the outcome
+cannot be saved, the export still reports the file it wrote. When an older
+export ends late (its volume hung) after a newer one has started writing, the
+older one does not record. It never throws.
 
 ### Palette
 
@@ -410,7 +416,7 @@ All under `test/`, vitest, same `createRequire` style as the existing files.
 | `shortcutActions.test.mjs` | palette commands appear in `paletteItems` with an empty accelerator; they are absent from `defaultKeybinds` and `shortcutRows`; ids are unique across both lists |
 | `shortcutsRunAction.test.mjs` | each command calls the export service with the live session id (or `null`) and `runAction` returns its result; a handler that returns nothing still yields `{ success: true }`; an unknown id and a throwing handler yield `{ success: false, error }` |
 | `paletteFeedback.test.mjs`, `exportCopy.test.mjs` | the palette line and the "Last export" line for success, failure and missing data |
-| `exportService.test.mjs` (stubbed `electron` and repositories) | no listen session returns the "no session" message; an empty session returns the "empty" message; no folder returns the "choose a folder" message; `autoExport` is a no-op when the setting is off; a write failure is recorded in `exportLastResult` and does not throw; a denied folder, a read-only folder, a full disk and a busy folder are each put into words |
+| `exportService.test.mjs` (stubbed `electron` and repositories) | no listen session returns the "no session" message; an empty session returns the "empty" message; no folder returns the "choose a folder" message; `autoExport` is a no-op when the setting is off; a write failure is recorded in `exportLastResult` and does not throw; a denied folder, a read-only folder, a full disk, a disk error, a folder that does not answer and a busy folder are each put into words; a system error's path is never shown; other failures are cut to one short line; a clipboard that refuses is reported; a failure before any write is not recorded; the file is reported even when the result cannot be saved; an older export that ends late does not replace a newer result |
 | `exportSettings.test.mjs` (in-memory store, stubbed dialog) | defaults; one key saved at a time; other keys ignored; a writable folder is saved, a cancelled picker saves nothing, an unwritable folder is reported and the old one kept |
 | `listenServiceFinish.test.mjs` | a turn is saved with the times the STT service reports; closing ends the session, titles it, then exports it; it waits for every turn still being saved; an existing title is kept; `closeSession` still resolves when titling and the export fail, and when the export hangs past 3 s |
 

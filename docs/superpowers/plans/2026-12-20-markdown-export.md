@@ -10,7 +10,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-20-markdown-export-design.md`. Read it first.
 
-**Rehearsed:** On 2026-12-20 every task below was run in order on a copy of the working tree. Each test failed as stated before its change and passed after it; the full suite then passed (41 files, 401 tests) and the renderer built. The "Expected" lines are from that run. If you see something else, the tree has changed since: read before you continue.
+**Rehearsed:** On 2026-12-20 every task below was run in order on a copy of the working tree. Each test failed as stated before its change and passed after it; the full suite then passed (41 files, 411 tests) and the renderer built. The "Expected" lines are from that run. If you see something else, the tree has changed since: read before you continue.
 
 **Conventions for this repo:**
 - Tests are `test/*.test.mjs`, run with `npx vitest run <file>`. They load CommonJS modules with `createRequire` and replace a module by seeding `require.cache` before requiring the module under test (the pattern is in `test/listenServiceCapture.test.mjs`). Vitest runs each file in its own process, so a seeded cache never leaks. Real `electron` and real `better-sqlite3` cannot load under vitest (`better-sqlite3` here is built for Electron's ABI), so tests stub both.
@@ -68,7 +68,7 @@ Order matters: Task 6 needs the modules from Tasks 3 to 5, Task 7 needs Tasks 2,
 - [ ] **Step 1: Run the suite and write down the totals**
 
 Run: `npx vitest run`
-Expected: every file passes. On 2026-12-20 the totals were `Test Files  30 passed (30)` and `Tests  259 passed (259)`, which includes the user's uncommitted tests. Note your two numbers: Task 13 expects 11 more files and 142 more tests.
+Expected: every file passes. On 2026-12-20 the totals were `Test Files  30 passed (30)` and `Tests  259 passed (259)`, which includes the user's uncommitted tests. Note your two numbers: Task 13 expects 11 more files and 152 more tests.
 
 - [ ] **Step 2: Confirm what is uncommitted under `docs/`**
 
@@ -2248,6 +2248,8 @@ git commit -m "Export: write a session file atomically and never over a note the
 
 This module must not require `listenService`: `listenService` requires it when a session closes (Task 7), and a cycle would hand one of them a half-built module. Callers pass the live session id instead. The test stubs `electron`, the four repositories and `settingsService`, and writes into a real temporary folder.
 
+Two rules about what the user reads. A failure is shown as a few words, never as a system error's own message, because that message holds the full path of the user's folder and is long. And `autoExport` records how a write ended only once it has something to write: a database that is closing, or an empty session, leaves the last result on the preferences page as it is. If an older export ends late because its volume hung, it does not replace the result of an export that started after it.
+
 - [ ] **Step 1: Write the failing test**
 
 ```js
@@ -2350,6 +2352,11 @@ describe('copyCurrentSession', () => {
         expect(text).not.toContain('## Transcript');
         expect(text).toContain('## Ask');
     });
+
+    it('reports a clipboard that refuses', async () => {
+        clipboard.writeText.mockImplementationOnce(() => { throw new Error('clipboard unavailable'); });
+        expect(await exportService.copyCurrentSession('s1')).toEqual({ success: false, message: 'Copy failed: clipboard unavailable' });
+    });
 });
 
 describe('exportCurrentSession', () => {
@@ -2380,10 +2387,37 @@ describe('exportCurrentSession', () => {
         ['EACCES', 'no permission to write to the folder'],
         ['EROFS', 'the folder is read-only'],
         ['ENOSPC', 'the disk is full'],
+        ['EDQUOT', 'the disk is full'],
+        ['ENAMETOOLONG', 'the file name is too long'],
+        ['EIO', 'the disk reported an error'],
+        ['ETIMEDOUT', 'the folder is not answering'],
         ['folder_busy', 'the folder is still busy'],
     ])('puts a %s failure into words', async (code, words) => {
         vi.spyOn(require('fs/promises'), 'stat').mockRejectedValueOnce(Object.assign(new Error(`${code}: simulated`), { code }));
         expect(await exportService.exportCurrentSession('s1')).toEqual({ success: false, message: `Export failed: ${words}` });
+    });
+
+    it('never shows the folder path that a system error carries', async () => {
+        const error = Object.assign(new Error(`EXDEV: cross-device link not permitted, rename '${dir}/a' -> '${dir}/b'`), { code: 'EXDEV' });
+        vi.spyOn(require('fs/promises'), 'stat').mockRejectedValueOnce(error);
+        const result = await exportService.exportCurrentSession('s1');
+        expect(result).toEqual({ success: false, message: 'Export failed: the system reported EXDEV' });
+        expect(result.message).not.toContain(dir);
+    });
+
+    it('keeps another kind of failure to one short line', async () => {
+        sessionRepository.getById.mockImplementation(() => { throw new Error(`database is locked\n${'x'.repeat(500)}`); });
+        expect(await exportService.exportCurrentSession('s1')).toEqual({ success: false, message: 'Export failed: database is locked' });
+        sessionRepository.getById.mockImplementation(() => { throw 'a bare string'; });
+        expect(await exportService.exportCurrentSession('s1')).toEqual({ success: false, message: 'Export failed: a bare string' });
+        sessionRepository.getById.mockImplementation(() => { throw null; });
+        expect(await exportService.exportCurrentSession('s1')).toEqual({ success: false, message: 'Export failed: unknown error' });
+    });
+
+    it('says so when the session is empty', async () => {
+        sttRepository.getAllTranscriptsBySessionId.mockReturnValue([]);
+        expect(await exportService.exportCurrentSession('s1')).toEqual({ success: false, message: 'Nothing to export: this session is empty' });
+        expect(exported()).toHaveLength(0);
     });
 });
 
@@ -2421,9 +2455,44 @@ describe('autoExport', () => {
         });
     });
 
-    it('does not throw when the repositories do', async () => {
+    it('does not throw when the repositories do, and records nothing: no write was attempted', async () => {
         sessionRepository.getById.mockImplementation(() => { throw new Error('db closed'); });
         expect(await exportService.autoExport('s1')).toEqual({ success: false, error: 'db closed' });
+        expect(settingsService.saveSettings).not.toHaveBeenCalled();
+    });
+
+    it('reports the file it wrote even when the result cannot be recorded', async () => {
+        settingsService.saveSettings.mockRejectedValueOnce(new Error('store is read-only'));
+        const thrown = await exportService.autoExport('s1');
+        expect(thrown).toEqual({ success: true, path: path.join(dir, exported()[0]) });
+
+        settingsService.saveSettings.mockResolvedValueOnce({ success: false, error: 'store is read-only' });
+        const refused = await exportService.autoExport('s1');
+        expect(refused).toEqual({ success: true, path: thrown.path });
+        expect(exported()).toHaveLength(1);
+    });
+
+    it('does not let an older export that ends late replace a newer result', async () => {
+        const fsp = require('fs/promises');
+        const realStat = fsp.stat;
+        const slow = path.join(dir, 'a share that has stopped answering');
+        let failSlow;
+        vi.spyOn(fsp, 'stat').mockImplementation(target => (target === slow ? new Promise((_, reject) => { failSlow = reject; }) : realStat(target)));
+
+        settings = { ...settings, exportFolder: slow };
+        const older = exportService.autoExport('s1');
+        await vi.waitFor(() => expect(failSlow).toBeTypeOf('function'));
+
+        settings = { ...settings, exportFolder: dir };
+        const newer = await exportService.autoExport('s1');
+        expect(newer.success).toBe(true);
+
+        failSlow(Object.assign(new Error(`EIO: i/o error, stat '${slow}'`), { code: 'EIO' }));
+        expect(await older).toEqual({ success: false, error: 'the disk reported an error' });
+        expect(settingsService.saveSettings).toHaveBeenCalledTimes(1);
+        expect(settingsService.saveSettings).toHaveBeenCalledWith({
+            exportLastResult: { ok: true, path: newer.path, error: '', at: expect.any(Number) },
+        });
     });
 });
 ```
@@ -2471,10 +2540,32 @@ const FAILURES = new Map([
     ['EPERM', 'no permission to write to the folder'],
     ['EROFS', 'the folder is read-only'],
     ['ENOSPC', 'the disk is full'],
+    ['EDQUOT', 'the disk is full'],
+    ['ENAMETOOLONG', 'the file name is too long'],
+    ['EBUSY', 'the folder is still busy'],
+    ['EIO', 'the disk reported an error'],
+    // What a sleeping network share or an unplugged disk answers.
+    ['ETIMEDOUT', 'the folder is not answering'],
+    ['EHOSTDOWN', 'the folder is not answering'],
+    ['EHOSTUNREACH', 'the folder is not answering'],
+    ['ENETDOWN', 'the folder is not answering'],
+    ['ENETUNREACH', 'the folder is not answering'],
+    ['ENOTCONN', 'the folder is not answering'],
+    ['ESTALE', 'the folder is not answering'],
 ]);
 
+const MAX_REASON_LENGTH = 120;
+
+/**
+ * A failure as a few words for a one-line status. A system error's own
+ * message is never shown: it holds the full path of the user's folder.
+ */
 function failureText(error) {
-    return (error && (FAILURES.get(error.code) || error.message)) || 'unknown error';
+    const code = error && error.code;
+    if (FAILURES.has(code)) return FAILURES.get(code);
+    if (typeof code === 'string' && /^E[A-Z0-9]+$/.test(code)) return `the system reported ${code}`;
+    const message = typeof error === 'string' ? error : error && error.message;
+    return String(message || '').split('\n')[0].trim().slice(0, MAX_REASON_LENGTH) || 'unknown error';
 }
 
 /** The live listen session if there is one, else the most recent listen session. */
@@ -2500,7 +2591,7 @@ const isEmpty = parts => parts.transcripts.length === 0 && parts.aiMessages.leng
 function render(parts, settings) {
     const options = {
         now: new Date(),
-        // Local time as it was when the session started, so a DST change in between cannot move the date.
+        // This machine's time zone as it stood when the session started, so a DST change since then cannot move the date.
         utcOffsetMinutes: -new Date((Number(parts.session.started_at) || 0) * 1000).getTimezoneOffset(),
         includeTranscript: settings.exportIncludeTranscript !== false,
     };
@@ -2548,35 +2639,56 @@ async function exportCurrentSession(liveSessionId) {
     }
 }
 
+// Counts the auto-exports that got as far as writing. Only the newest one records its result.
+let autoExportAttempts = 0;
+
+/**
+ * Saves how an auto-export ended, for the preferences page. Never throws:
+ * the file is written or not whatever happens to this note about it.
+ */
+async function recordLastResult(result, attempt) {
+    // An export that ends late (its volume hung) must not replace the result of one that started after it.
+    if (attempt !== autoExportAttempts) return;
+    try {
+        const exportLastResult = { ok: result.success, path: result.path || '', error: result.error || '', at: Date.now() };
+        const saved = await settingsService.saveSettings({ exportLastResult });
+        if (saved && saved.success === false) console.error('[Export] could not record the result:', saved.error);
+    } catch (error) {
+        console.error('[Export] could not record the result:', error);
+    }
+}
+
 /**
  * Called when a listen session ends. Does nothing unless the user turned
- * auto-export on and chose a folder. Records what happened for the
- * preferences page. Never throws.
+ * auto-export on and chose a folder. Once it has something to write, it
+ * records how the write ended for the preferences page. Never throws.
  */
 async function autoExport(id) {
-    let attempted = false;
+    let parts;
+    let settings;
     try {
-        const settings = await settingsService.getSettings();
+        settings = await settingsService.getSettings();
         if (!settings.exportAutoEnabled || !settings.exportFolder) return { success: false, error: 'off' };
-        const parts = await loadParts(id);
+        parts = await loadParts(id);
         if (!parts || isEmpty(parts)) return { success: false, error: 'empty' };
-        attempted = true;
+    } catch (error) {
+        // Nothing was attempted, so the last result on the preferences page stays as it is.
+        console.error('[Export] auto-export failed:', error);
+        return { success: false, error: failureText(error) };
+    }
+
+    const attempt = ++autoExportAttempts;
+    let result;
+    try {
         const { markdown, fileName } = render(parts, settings);
         const written = await writeExport(settings.exportFolder, fileName, markdown, id);
-        await settingsService.saveSettings({ exportLastResult: { ok: true, path: written.path, error: '', at: Date.now() } });
-        return { success: true, path: written.path };
+        result = { success: true, path: written.path };
     } catch (error) {
         console.error('[Export] auto-export failed:', error);
-        const text = failureText(error);
-        if (attempted) {
-            try {
-                await settingsService.saveSettings({ exportLastResult: { ok: false, path: '', error: text, at: Date.now() } });
-            } catch (saveError) {
-                console.error('[Export] could not record the failure:', saveError);
-            }
-        }
-        return { success: false, error: text };
+        result = { success: false, error: failureText(error) };
     }
+    await recordLastResult(result, attempt);
+    return result;
 }
 
 module.exports = { resolveSessionId, loadParts, copyCurrentSession, exportCurrentSession, autoExport, MESSAGES };
@@ -2585,7 +2697,7 @@ module.exports = { resolveSessionId, loadParts, copyCurrentSession, exportCurren
 - [ ] **Step 4: Run the test to verify it passes**
 
 Run: `npx vitest run test/exportService.test.mjs`
-Expected: PASS, `Tests  18 passed (18)`
+Expected: PASS, `Tests  28 passed (28)`
 
 - [ ] **Step 5: Commit**
 
@@ -4120,7 +4232,7 @@ git commit -m "Preferences: an Export section for the folder, auto-export and th
 - [ ] **Step 1: Run the full suite**
 
 Run: `npx vitest run`
-Expected: every file passes, with 11 more files and 142 more tests than the baseline from Task 0 (`Test Files  41 passed (41)`, `Tests  401 passed (401)` on 2026-12-20).
+Expected: every file passes, with 11 more files and 152 more tests than the baseline from Task 0 (`Test Files  41 passed (41)`, `Tests  411 passed (411)` on 2026-12-20).
 
 - [ ] **Step 2: Build the renderer**
 
