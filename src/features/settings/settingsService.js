@@ -215,7 +215,11 @@ function getDefaultSettings() {
         backgroundTransparency: 0.5,
         fontSize: 14,
         contentProtection: true,
-        autoHideOnScreenShare: true
+        autoHideOnScreenShare: true,
+        // Markdown export. Off until the user chooses a folder and turns it on.
+        exportAutoEnabled: false,
+        exportFolder: '',
+        exportIncludeTranscript: true
     };
 }
 
@@ -423,6 +427,58 @@ async function setUseScreenContext(enabled) {
     return Boolean(enabled);
 }
 
+/** The export settings the General page shows, plus the last automatic export's outcome. */
+async function getExportSettings() {
+    const settings = await getSettings();
+    return {
+        exportAutoEnabled: settings.exportAutoEnabled === true,
+        exportFolder: typeof settings.exportFolder === 'string' ? settings.exportFolder : '',
+        exportIncludeTranscript: settings.exportIncludeTranscript !== false,
+        exportLastResult: settings.exportLastResult || null,
+    };
+}
+
+/** Saves any of the three export settings and returns all of them as stored. */
+async function setExportSettings(patch = {}) {
+    const next = {};
+    if ('exportAutoEnabled' in patch) next.exportAutoEnabled = Boolean(patch.exportAutoEnabled);
+    if ('exportIncludeTranscript' in patch) next.exportIncludeTranscript = Boolean(patch.exportIncludeTranscript);
+    if ('exportFolder' in patch) next.exportFolder = String(patch.exportFolder || '');
+    const saved = await saveSettings(next);
+    if (!saved.success) throw new Error(saved.error || 'Could not save');
+    return getExportSettings();
+}
+
+/**
+ * Folder picker for the export folder. Writes a probe file before saving, so
+ * a macOS folder-permission prompt appears now and not at the end of a call.
+ * @returns {Promise<null | { folder: string } | { error: string }>}  null when cancelled
+ */
+async function chooseExportFolder(parentWindow) {
+    const { dialog } = require('electron');
+    const { probeFolder } = require('../export/exportFiles');
+    const current = await getExportSettings();
+    const options = {
+        title: 'Choose an export folder',
+        buttonLabel: 'Choose',
+        defaultPath: current.exportFolder || undefined,
+        properties: ['openDirectory', 'createDirectory'],
+    };
+    const result = parentWindow && !parentWindow.isDestroyed()
+        ? await dialog.showOpenDialog(parentWindow, options)
+        : await dialog.showOpenDialog(options);
+    if (result.canceled || !result.filePaths || !result.filePaths[0]) return null;
+    const folder = result.filePaths[0];
+    try {
+        await probeFolder(folder);
+    } catch (error) {
+        console.warn('[SettingsService] Export folder is not writable:', error.message);
+        return { error: 'Epsilon cannot write to that folder.' };
+    }
+    await saveSettings({ exportFolder: folder });
+    return { folder };
+}
+
 async function getAutoUpdateSetting() {
     try {
         return settingsRepository.getAutoUpdate();
@@ -478,6 +534,9 @@ module.exports = {
     updateContentProtection,
     getAutoUpdateSetting,
     getAutoHideOnScreenShare,
+    getExportSettings,
+    setExportSettings,
+    chooseExportFolder,
     setAutoHideOnScreenShare,
     getUseScreenContext,
     setUseScreenContext,
