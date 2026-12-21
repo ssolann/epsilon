@@ -10,7 +10,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-20-markdown-export-design.md`. Read it first.
 
-**Rehearsed:** On 2026-12-20 every task below was run in order on a copy of the working tree. Each test failed as stated before its change and passed after it; the full suite then passed (41 files, 360 tests) and the renderer built. The "Expected" lines are from that run. If you see something else, the tree has changed since: read before you continue.
+**Rehearsed:** On 2026-12-20 every task below was run in order on a copy of the working tree. Each test failed as stated before its change and passed after it; the full suite then passed (41 files, 362 tests) and the renderer built. The "Expected" lines are from that run. If you see something else, the tree has changed since: read before you continue.
 
 **Conventions for this repo:**
 - Tests are `test/*.test.mjs`, run with `npx vitest run <file>`. They load CommonJS modules with `createRequire` and replace a module by seeding `require.cache` before requiring the module under test (the pattern is in `test/listenServiceCapture.test.mjs`). Vitest runs each file in its own process, so a seeded cache never leaks. Real `electron` and real `better-sqlite3` cannot load under vitest (`better-sqlite3` here is built for Electron's ABI), so tests stub both.
@@ -42,7 +42,7 @@ Modified:
 
 | path | change |
 |---|---|
-| `src/features/listen/stt/sttService.js` | Owns a `TurnClock`; every provider result goes through new `publishSttUpdate`; both flush methods pass the turn's times on; `closeSessions` flushes a pending turn instead of dropping it. |
+| `src/features/listen/stt/sttService.js` | Owns a `TurnClock`; every result shown in the listen window goes through new `publishSttUpdate` and every buffered final through the debounce methods, and both tell the clock; both flush methods pass the turn's times on; `closeSessions` flushes a pending turn instead of dropping it. |
 | `src/features/common/config/schema.js` | `transcripts` gains `started_at_ms` and `ended_at_ms`. |
 | `src/features/listen/stt/repositories/sqlite.repository.js`, `index.js` | `addTranscript` stores the turn times; turns are read back by turn start. |
 | `src/features/common/repositories/session/sqlite.repository.js`, `index.js` | New `getLatestListen`. |
@@ -67,7 +67,7 @@ Order matters: Task 6 needs the modules from Tasks 3 to 5, Task 7 needs Tasks 2,
 - [ ] **Step 1: Run the suite and write down the totals**
 
 Run: `npx vitest run`
-Expected: every file passes. On 2026-12-20 the totals were `Test Files  30 passed (30)` and `Tests  259 passed (259)`, which includes the user's uncommitted tests. Note your two numbers: Task 13 expects 11 more files and 101 more tests.
+Expected: every file passes. On 2026-12-20 the totals were `Test Files  30 passed (30)` and `Tests  259 passed (259)`, which includes the user's uncommitted tests. Note your two numbers: Task 13 expects 11 more files and 103 more tests.
 
 - [ ] **Step 2: Confirm what is uncommitted under `docs/`**
 
@@ -189,6 +189,8 @@ git commit -m "Listen: a clock for when each speaker's turn started and ended" -
 
 How it works today: the provider message handlers inside `initializeSttSessions` send an `stt-update` to the listen window for every partial and final result. Two seconds after a speaker's last result (`COMPLETION_DEBOUNCE_MS`), `flushMyCompletion` or `flushTheirCompletion` hands the whole turn to `onTranscriptionComplete`, and `listenService` saves it. Two problems follow. The saved time is the flush time, two seconds late and in whole seconds. And `closeSessions()` clears the debounce timers and the buffers without flushing, so whatever was said in the two seconds before Stop is never saved.
 
+Text enters a turn by two doors, and the clock has to stand at both. A partial result is shown with an `stt-update` (Step 6 routes those through `publishSttUpdate`). A final result is appended by `debounceMyCompletion` or `debounceTheirCompletion`, and for Deepgram finals and OpenAI `completed` events that is the only thing that happens: no `stt-update` is sent. A short utterance can arrive as a final with no partial before it, so the debounce methods note the clock too (Step 4).
+
 - [ ] **Step 1: Write the failing test**
 
 ```js
@@ -243,6 +245,20 @@ describe('SttService turn timing', () => {
         expect(completed).toHaveBeenCalledWith('Me', 'hello', { startedAtMs: 1_000_000, endedAtMs: 1_000_800 });
     });
 
+    it('a final result with no partial before it still starts the turn', () => {
+        stt.debounceMyCompletion('yes');       // Deepgram sends some finals with no interim result first
+        vi.advanceTimersByTime(2000);
+        expect(completed).toHaveBeenCalledWith('Me', 'yes', { startedAtMs: 1_000_000, endedAtMs: 1_000_000 });
+    });
+
+    it('a final result moves the end of the turn', () => {
+        stt.publishSttUpdate({ speaker: 'Them', text: 'so', isPartial: true });
+        vi.setSystemTime(1_001_500);
+        stt.debounceTheirCompletion('so it goes');
+        vi.advanceTimersByTime(2000);
+        expect(completed).toHaveBeenCalledWith('Them', 'so it goes', { startedAtMs: 1_000_000, endedAtMs: 1_001_500 });
+    });
+
     it('the final update a flush sends does not start the next turn', () => {
         stt.publishSttUpdate({ speaker: 'Them', text: 'one', isPartial: true });
         stt.debounceTheirCompletion('one');
@@ -256,9 +272,9 @@ describe('SttService turn timing', () => {
 
     it('times the two speakers separately', () => {
         stt.publishSttUpdate({ speaker: 'Me', text: 'a', isPartial: true });
+        stt.debounceMyCompletion('a');
         vi.setSystemTime(1_000_300);
         stt.publishSttUpdate({ speaker: 'Them', text: 'b', isPartial: true });
-        stt.debounceMyCompletion('a');
         stt.debounceTheirCompletion('b');
         vi.advanceTimersByTime(2000);
         expect(completed).toHaveBeenCalledWith('Me', 'a', { startedAtMs: 1_000_000, endedAtMs: 1_000_000 });
@@ -291,7 +307,7 @@ describe('SttService turn timing', () => {
 - [ ] **Step 2: Run the test to verify it fails**
 
 Run: `npx vitest run test/sttTurnTiming.test.mjs`
-Expected: FAIL, `Tests  6 failed | 1 passed (7)`, with `TypeError: stt.publishSttUpdate is not a function`
+Expected: FAIL, `Tests  8 failed | 1 passed (9)`. Most fail with `TypeError: stt.publishSttUpdate is not a function`.
 
 - [ ] **Step 3: Add the clock and `publishSttUpdate`**
 
@@ -333,9 +349,9 @@ Replace with:
 
 ```js
     /**
-     * Every partial and final result from a provider goes to the renderer
-     * through here, so the turn clock sees when a turn starts and when it
-     * last produced text.
+     * Every result a provider handler shows in the listen window goes through
+     * here, so the turn clock sees it. Final text that is buffered without
+     * being shown is noted in the two debounce methods.
      */
     publishSttUpdate(payload) {
         this.turnClock.note(payload.speaker, Date.now());
@@ -345,7 +361,37 @@ Replace with:
     flushMyCompletion() {
 ```
 
-- [ ] **Step 4: Pass the turn's times from both flush methods**
+- [ ] **Step 4: Count a buffered final result toward the turn**
+
+In `src/features/listen/stt/sttService.js`, find:
+
+```js
+    debounceMyCompletion(text) {
+```
+
+Replace with:
+
+```js
+    debounceMyCompletion(text) {
+        // A final result counts toward the turn's times even when no partial came before it.
+        this.turnClock.note('Me', Date.now());
+```
+
+In `src/features/listen/stt/sttService.js`, find:
+
+```js
+    debounceTheirCompletion(text) {
+```
+
+Replace with:
+
+```js
+    debounceTheirCompletion(text) {
+        // A final result counts toward the turn's times even when no partial came before it.
+        this.turnClock.note('Them', Date.now());
+```
+
+- [ ] **Step 5: Pass the turn's times from both flush methods**
 
 The `take` call goes after the early return, so a flush with nothing to say does not close a turn.
 
@@ -403,7 +449,7 @@ Replace with:
             this.onTranscriptionComplete('Them', finalText, timing);
 ```
 
-- [ ] **Step 5: Send every provider result through `publishSttUpdate`**
+- [ ] **Step 6: Send every result shown in the listen window through `publishSttUpdate`**
 
 Inside `initializeSttSessions` there are 8 calls that start `this.sendToRenderer('stt-update', {`. Each becomes `this.publishSttUpdate({`. The two `stt-update` sends inside the flush methods stay as they are: they announce the finished turn and must not start the next one. Run this from the repository root. It rewrites exactly those 8 and stops if it counts a different number:
 
@@ -433,7 +479,7 @@ grep -c "this.sendToRenderer('stt-update'" src/features/listen/stt/sttService.js
 
 Expected: `8`, then `3` (the one inside `publishSttUpdate` and the two in the flush methods).
 
-- [ ] **Step 6: Flush pending turns when the sessions close**
+- [ ] **Step 7: Flush pending turns when the sessions close**
 
 `closeSessions()` has already cleared both debounce timers by this point, so nothing fires twice.
 
@@ -456,12 +502,12 @@ Replace with:
         const closePromises = [];
 ```
 
-- [ ] **Step 7: Run the test to verify it passes**
+- [ ] **Step 8: Run the test to verify it passes**
 
 Run: `npx vitest run test/sttTurnTiming.test.mjs`
-Expected: PASS, `Tests  7 passed (7)`
+Expected: PASS, `Tests  9 passed (9)`
 
-- [ ] **Step 8: Commit**
+- [ ] **Step 9: Commit**
 
 ```bash
 git add src/features/listen/stt/sttService.js test/sttTurnTiming.test.mjs
@@ -3433,7 +3479,7 @@ git commit -m "Preferences: an Export section for the folder, auto-export and th
 - [ ] **Step 1: Run the full suite**
 
 Run: `npx vitest run`
-Expected: every file passes, with 11 more files and 101 more tests than the baseline from Task 0 (`Test Files  41 passed (41)`, `Tests  360 passed (360)` on 2026-12-20).
+Expected: every file passes, with 11 more files and 103 more tests than the baseline from Task 0 (`Test Files  41 passed (41)`, `Tests  362 passed (362)` on 2026-12-20).
 
 - [ ] **Step 2: Build the renderer**
 
