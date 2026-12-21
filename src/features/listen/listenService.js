@@ -4,7 +4,12 @@ const SummaryService = require('./summary/summaryService');
 const authService = require('../common/services/authService');
 const sessionRepository = require('../common/repositories/session');
 const sttRepository = require('./stt/repositories');
+const summaryRepository = require('./summary/repositories');
+const { topicFromSummaryText, isPlaceholderTitle } = require('../export/sessionMarkdown');
 const internalBridge = require('../../bridge/internalBridge');
+
+// How long closing a session waits for the auto-export before moving on.
+const FINISH_EXPORT_TIMEOUT_MS = 3000;
 
 class ListenService {
     constructor() {
@@ -13,6 +18,8 @@ class ListenService {
         this.currentSessionId = null;
         this.isInitializingSession = false;
         this.captureFailing = false;
+        // Settles once every completed turn so far is in the database; closeSession waits for it.
+        this.turnSaves = Promise.resolve();
 
         this.setupServiceCallbacks();
         // The sidecar getter is lazy: subscribing spawns nothing.
@@ -23,8 +30,11 @@ class ListenService {
     setupServiceCallbacks() {
         // STT service callbacks
         this.sttService.setCallbacks({
-            onTranscriptionComplete: (speaker, text) => {
-                this.handleTranscriptionComplete(speaker, text);
+            onTranscriptionComplete: (speaker, text, timing) => {
+                const save = this.handleTranscriptionComplete(speaker, text, timing).catch(error => {
+                    console.error('[ListenService] Failed to handle a completed turn:', error);
+                });
+                this.turnSaves = Promise.all([this.turnSaves, save]);
             },
             onStatusUpdate: (status) => {
                 this.sendToRenderer('update-status', status);
@@ -175,17 +185,17 @@ class ListenService {
         }
     }
 
-    async handleTranscriptionComplete(speaker, text) {
+    async handleTranscriptionComplete(speaker, text, timing) {
         console.log(`[ListenService] Transcription complete: ${speaker} - ${text}`);
         
         // Save to database
-        await this.saveConversationTurn(speaker, text);
+        await this.saveConversationTurn(speaker, text, timing);
         
         // Add to summary service for analysis
         this.summaryService.addConversationTurn(speaker, text);
     }
 
-    async saveConversationTurn(speaker, transcription) {
+    async saveConversationTurn(speaker, transcription, timing = {}) {
         if (!this.currentSessionId) {
             console.error('[DB] Cannot save turn, no active session ID.');
             return;
@@ -198,6 +208,8 @@ class ListenService {
                 sessionId: this.currentSessionId,
                 speaker: speaker,
                 text: transcription.trim(),
+                startedAtMs: timing.startedAtMs,
+                endedAtMs: timing.endedAtMs,
             });
             console.log(`[DB] Saved transcript for session ${this.currentSessionId}: (${speaker})`);
         } catch (error) {
@@ -312,24 +324,63 @@ class ListenService {
             this.sendToRenderer('change-listen-capture-state', { status: "stop" });
             // Close STT sessions
             await this.sttService.closeSessions();
+            // closeSessions flushes turns still waiting on the debounce. Let them reach the database.
+            await this.turnSaves;
 
             await this.stopMacOSAudioCapture();
 
             // End database session
-            if (this.currentSessionId) {
-                await sessionRepository.end(this.currentSessionId);
-                console.log(`[DB] Session ${this.currentSessionId} ended.`);
+            const endedSessionId = this.currentSessionId;
+            if (endedSessionId) {
+                await sessionRepository.end(endedSessionId);
+                console.log(`[DB] Session ${endedSessionId} ended.`);
             }
 
             // Reset state
             this.currentSessionId = null;
             this.summaryService.resetConversationHistory();
 
+            // Title and auto-export come last and cannot fail the close.
+            if (endedSessionId) await this.finishSession(endedSessionId);
+
             console.log('Listen service session closed.');
             return { success: true };
         } catch (error) {
             console.error('Error closing listen service session:', error);
             return { success: false, error: error.message };
+        }
+    }
+
+    /**
+     * After a session ends: give it a real title, then auto-export it.
+     * Never throws, and never waits more than FINISH_EXPORT_TIMEOUT_MS for the export.
+     */
+    async finishSession(sessionId) {
+        try {
+            const session = await sessionRepository.getById(sessionId);
+            if (session && isPlaceholderTitle(session.title)) {
+                const summary = await summaryRepository.getSummaryBySessionId(sessionId);
+                const topic = topicFromSummaryText(summary && summary.text);
+                if (topic) await sessionRepository.updateTitle(sessionId, topic);
+            }
+        } catch (error) {
+            console.error('[ListenService] Could not title the session:', error);
+        }
+
+        let timer = null;
+        try {
+            // Required here, not at the top: exportService pulls in the settings service.
+            const exportService = require('../export/exportService');
+            const timeout = new Promise(resolve => {
+                timer = setTimeout(() => resolve({ success: false, error: 'timeout' }), FINISH_EXPORT_TIMEOUT_MS);
+            });
+            const result = await Promise.race([exportService.autoExport(sessionId), timeout]);
+            if (result && result.success) console.log(`[ListenService] Session exported to ${result.path}`);
+            else if (result && result.error === 'timeout') console.warn('[ListenService] Auto-export is taking too long; not waiting for it.');
+        } catch (error) {
+            console.error('[ListenService] Auto-export failed:', error);
+        } finally {
+            clearTimeout(timer);
         }
     }
 
