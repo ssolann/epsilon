@@ -2,6 +2,7 @@ const { BrowserWindow } = require('electron');
 const { createSTT } = require('../../common/ai/factory');
 const modelStateService = require('../../common/services/modelStateService');
 const { toBuffer } = require('../../common/utils/pcm');
+const { TurnClock } = require('./turnClock');
 
 const COMPLETION_DEBOUNCE_MS = 2000;
 const PCM_MIME_TYPE = 'audio/pcm;rate=24000';
@@ -52,6 +53,9 @@ class SttService {
         this.myCompletionTimer = null;
         this.theirCompletionTimer = null;
         
+        // When each speaker's current turn started and last produced text
+        this.turnClock = new TurnClock();
+
         // macOS capture sidecar routing (null while not attached)
         this.detachSidecar = null;
 
@@ -81,13 +85,24 @@ class SttService {
         }
     }
 
+    /**
+     * Every result a provider handler shows in the listen window goes through
+     * here, so the turn clock sees it. Final text that is buffered without
+     * being shown is noted in the two debounce methods.
+     */
+    publishSttUpdate(payload) {
+        this.turnClock.note(payload.speaker, Date.now());
+        this.sendToRenderer('stt-update', payload);
+    }
+
     flushMyCompletion() {
         const finalText = (this.myCompletionBuffer + this.myCurrentUtterance).trim();
         if (!this.modelInfo || !finalText) return;
+        const timing = this.turnClock.take('Me', Date.now());
 
         // Notify completion callback
         if (this.onTranscriptionComplete) {
-            this.onTranscriptionComplete('Me', finalText);
+            this.onTranscriptionComplete('Me', finalText, timing);
         }
         
         // Send to renderer as final
@@ -111,10 +126,11 @@ class SttService {
     flushTheirCompletion() {
         const finalText = (this.theirCompletionBuffer + this.theirCurrentUtterance).trim();
         if (!this.modelInfo || !finalText) return;
+        const timing = this.turnClock.take('Them', Date.now());
         
         // Notify completion callback
         if (this.onTranscriptionComplete) {
-            this.onTranscriptionComplete('Them', finalText);
+            this.onTranscriptionComplete('Them', finalText, timing);
         }
         
         // Send to renderer as final
@@ -136,6 +152,8 @@ class SttService {
     }
 
     debounceMyCompletion(text) {
+        // A final result counts toward the turn's times even when no partial came before it.
+        this.turnClock.note('Me', Date.now());
         if (this.modelInfo?.provider === 'gemini') {
             this.myCompletionBuffer += text;
         } else {
@@ -147,6 +165,8 @@ class SttService {
     }
 
     debounceTheirCompletion(text) {
+        // A final result counts toward the turn's times even when no partial came before it.
+        this.turnClock.note('Them', Date.now());
         if (this.modelInfo?.provider === 'gemini') {
             this.theirCompletionBuffer += text;
         } else {
@@ -201,7 +221,7 @@ class SttService {
                     if (!isNoise && finalText.length > 2) {
                         this.debounceMyCompletion(finalText);
                         
-                        this.sendToRenderer('stt-update', {
+                        this.publishSttUpdate({
                             speaker: 'Me',
                             text: finalText,
                             isPartial: false,
@@ -236,7 +256,7 @@ class SttService {
             
                 this.debounceMyCompletion(textChunk);
                 
-                this.sendToRenderer('stt-update', {
+                this.publishSttUpdate({
                     speaker: 'Me',
                     text: this.myCompletionBuffer,
                     isPartial: true,
@@ -266,7 +286,7 @@ class SttService {
                     
                     const continuousText = (this.myCompletionBuffer + ' ' + this.myCurrentUtterance).trim();
 
-                    this.sendToRenderer('stt-update', {
+                    this.publishSttUpdate({
                         speaker: 'Me',
                         text: continuousText,
                         isPartial: true,
@@ -285,7 +305,7 @@ class SttService {
                     this.myCurrentUtterance += text;
                     const continuousText = this.myCompletionBuffer + (this.myCompletionBuffer ? ' ' : '') + this.myCurrentUtterance;
                     if (text && !text.includes('vq_lbr_audio_')) {
-                        this.sendToRenderer('stt-update', {
+                        this.publishSttUpdate({
                             speaker: 'Me',
                             text: continuousText,
                             isPartial: true,
@@ -343,7 +363,7 @@ class SttService {
                     if (!isNoise && finalText.length > 2) {
                         this.debounceTheirCompletion(finalText);
                         
-                        this.sendToRenderer('stt-update', {
+                        this.publishSttUpdate({
                             speaker: 'Them',
                             text: finalText,
                             isPartial: false,
@@ -378,7 +398,7 @@ class SttService {
 
                 this.debounceTheirCompletion(textChunk);
                 
-                this.sendToRenderer('stt-update', {
+                this.publishSttUpdate({
                     speaker: 'Them',
                     text: this.theirCompletionBuffer,
                     isPartial: true,
@@ -404,7 +424,7 @@ class SttService {
                     
                     const continuousText = (this.theirCompletionBuffer + ' ' + this.theirCurrentUtterance).trim();
 
-                    this.sendToRenderer('stt-update', {
+                    this.publishSttUpdate({
                         speaker: 'Them',
                         text: continuousText,
                         isPartial: true,
@@ -422,7 +442,7 @@ class SttService {
                     this.theirCurrentUtterance += text;
                     const continuousText = this.theirCompletionBuffer + (this.theirCompletionBuffer ? ' ' : '') + this.theirCurrentUtterance;
                     if (text && !text.includes('vq_lbr_audio_')) {
-                        this.sendToRenderer('stt-update', {
+                        this.publishSttUpdate({
                             speaker: 'Them',
                             text: continuousText,
                             isPartial: true,
@@ -681,6 +701,13 @@ class SttService {
             clearTimeout(this.theirCompletionTimer);
             this.theirCompletionTimer = null;
         }
+
+        // A turn still waiting on the debounce, or an interim result that never
+        // became final, is the end of the conversation. Save it instead of
+        // dropping it with the buffers below.
+        this.flushMyCompletion();
+        this.flushTheirCompletion();
+        this.turnClock = new TurnClock();
 
         const closePromises = [];
         if (this.mySttSession) {
