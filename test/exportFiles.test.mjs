@@ -294,6 +294,32 @@ describe('a session whose title changed', () => {
         expect(names()).toEqual([NAME]);
     });
 
+    it('keeps the file when the new name differs only in its capitals', async () => {
+        const first = await writeExport(dir, NAME, doc('s1'), 's1');
+        const second = await writeExport(dir, NAME.replace('Pricing changes', 'Pricing Changes'), doc('s1', 'more'), 's1', first.path);
+        // One file either way. Where case is ignored (a Mac's default) the two names are one file, replaced in
+        // place; removing "the earlier one" there would remove the export. Where it is not, the earlier one goes.
+        expect(names()).toHaveLength(1);
+        expect(fs.readFileSync(second.path, 'utf8')).toBe(doc('s1', 'more'));
+    });
+
+    it('never removes a second name of the file it is replacing', async () => {
+        // A hard link gives one file two names on any volume, as ignoring case does on some.
+        const first = await writeExport(dir, NAME, doc('s1'), 's1');
+        fs.linkSync(first.path, path.join(dir, LATER));
+        const second = await writeExport(dir, LATER, doc('s1', 'more'), 's1', first.path);
+        expect(names()).toEqual([NAME, LATER]);
+        expect(fs.readFileSync(second.path, 'utf8')).toBe(doc('s1', 'more'));
+    });
+
+    it('removes the earlier file also when the new name already holds an older export of this session', async () => {
+        await writeExport(dir, LATER, doc('s1', 'from an earlier run'), 's1');
+        const first = await writeExport(dir, NAME, doc('s1'), 's1');
+        const second = await writeExport(dir, LATER, doc('s1', 'more'), 's1', first.path);
+        expect(names()).toEqual([LATER]);
+        expect(fs.readFileSync(second.path, 'utf8')).toBe(doc('s1', 'more'));
+    });
+
     it('replaces in place when the name has not changed', async () => {
         const first = await writeExport(dir, NAME, doc('s1'), 's1');
         const again = await writeExport(dir, NAME, doc('s1', 'more'), 's1', first.path);

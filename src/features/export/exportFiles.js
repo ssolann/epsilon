@@ -155,15 +155,33 @@ async function stampExportTime(file, markdown) {
 const isPlainName = name => Boolean(name) && name === path.basename(name) && name !== '.' && name !== '..';
 
 /**
+ * True when both paths exist and name one file. Comparing the two as text is
+ * not enough: a volume that ignores case (the default on a Mac) gives a file
+ * as many spellings as its name has letters.
+ */
+async function isSameFile(a, b) {
+    const look = file => fs.lstat(file, { bigint: true }).catch(error => {
+        if (error.code === 'ENOENT') return null;
+        throw error;
+    });
+    const [first, second] = await Promise.all([look(a), look(b)]);
+    return Boolean(first && second) && first.dev === second.dev && first.ino === second.ino;
+}
+
+/**
  * True when `previous` is this session's export under an earlier name: a file
- * in `dir` other than `target`, ours and untouched. Anything else, or a file
- * that cannot be looked at, is left alone.
+ * in `dir`, ours and untouched, that is not the file `target` names. When the
+ * two are one file (the name is unchanged, or changed only in its capitals on
+ * a volume that ignores case), that file is about to be replaced in place and
+ * must not be removed afterwards. Anything else, or a file that cannot be
+ * looked at, is left alone.
  */
 async function isSuperseded(previous, target, dir, sessionId) {
     try {
-        if (!previous || previous === target || path.resolve(path.dirname(previous)) !== path.resolve(dir)) return false;
+        if (!previous || path.resolve(path.dirname(previous)) !== path.resolve(dir)) return false;
         const entry = await entryAt(previous);
-        return Boolean(entry && entry.isFile()) && await isOursAndUntouched(previous, sessionId);
+        if (!entry || !entry.isFile() || await isSameFile(previous, target)) return false;
+        return await isOursAndUntouched(previous, sessionId);
     } catch {
         return false;
     }

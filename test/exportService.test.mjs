@@ -271,6 +271,15 @@ describe('one file for a session', () => {
         expect(exported()).toEqual([path.basename(third.path)]);
     });
 
+    it('keeps the file when the title changed only in its capitals', async () => {
+        titled('Pricing Changes');
+        await exportService.exportCurrentSession('s1');
+        titled('Pricing changes');
+        const second = await exportService.autoExport('s1');
+        expect(exported()).toHaveLength(1);
+        expect(fs.readFileSync(second.path, 'utf8')).toContain('# Pricing changes\n');
+    });
+
     it('keeps the earlier file when the user has changed it since', async () => {
         titled('Session @ 2:02:11 PM');
         const first = await exportService.exportCurrentSession('s1');

@@ -352,6 +352,9 @@ describe('a meeting that began after its session was opened', () => {
         // The second in which listening began counts as the meeting.
         const sameSecond = { ...parts, aiMessages: [{ role: 'user', content: 'same second', sent_at: listenSecond }] };
         expect(renderSessionMarkdown(sameSecond, OPTIONS)).toContain('**[00:00] same second**');
+        // A question with no time cannot be judged, so it stays.
+        const untimed = { ...parts, aiMessages: [{ role: 'user', content: 'no time stored' }] };
+        expect(renderSessionMarkdown(untimed, OPTIONS)).toContain('**[00:00] no time stored**');
     });
 
     it('knows when a document would hold nothing but its title', () => {

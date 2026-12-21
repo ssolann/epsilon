@@ -254,7 +254,8 @@ function askSection(aiMessages, startMs) {
     }
     // A question from before listening began belongs to the chat before the meeting, and so does
     // its answer. `sent_at` is in whole seconds, so the second in which listening began counts as after.
-    const inMeeting = pairs.filter(pair => pair.atMs >= Math.floor(startMs / 1000) * 1000);
+    // A question with no time stays: there is nothing to judge it by.
+    const inMeeting = pairs.filter(pair => !pair.atMs || pair.atMs >= Math.floor(startMs / 1000) * 1000);
     if (!inMeeting.length) return null;
     const blocks = inMeeting.map(pair => {
         const answer = String(pair.answer || '').trim() || '(no answer recorded)';
